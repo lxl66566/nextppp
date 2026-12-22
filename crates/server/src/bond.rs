@@ -25,7 +25,7 @@ use aggligator::{
 };
 use nextppp_common::{
     link::{LinkReadHalf, LinkWriteHalf, bond_cfg, split_link},
-    tunnel::{FrameReader, OutFrame, TxWire, run_writer},
+    tunnel::{BufferPool, FrameReader, OutFrame, TxWire, run_writer},
 };
 use nextppp_core::Session;
 use spdlog::prelude::*;
@@ -113,9 +113,10 @@ pub(crate) async fn run_bonded(incoming: AggIncoming, rt: ServerRuntime, stats: 
     });
 
     let (rh, wh) = channel.into_stream().into_split();
+    let pool = BufferPool::default();
     let (out_tx, out_rx) = mpsc::channel::<OutFrame>(OUTBOUND_BOUND);
-    let mut writer = tokio::spawn(run_writer(TxWire::Prefix, wh, out_rx));
-    let reader = FrameReader::prefix(rh);
+    let mut writer = tokio::spawn(run_writer(TxWire::Prefix, wh, out_rx, pool.clone()));
+    let reader = FrameReader::prefix(rh, pool.clone());
     info!("bond channel {id:016x} established");
     run_demux(
         reader,
@@ -124,6 +125,7 @@ pub(crate) async fn run_bonded(incoming: AggIncoming, rt: ServerRuntime, stats: 
         &rt,
         &format!("bond {id:016x}"),
         &stats,
+        pool,
     )
     .await;
 }

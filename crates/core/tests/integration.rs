@@ -606,6 +606,40 @@ fn session_incremental_decode_random_chunks() {
     }
 }
 
+/// Cursor-based decode: the consumed prefix stays in the buffer and the
+/// caller advances its own offset instead of draining per frame.
+#[test]
+fn session_poll_frame_at_advances_cursor() {
+    for plaintext in [false, true] {
+        let (mut client, mut server) = session_pair(plaintext);
+        let messages: Vec<Vec<u8>> = vec![b"one".to_vec(), vec![0x42; 4096], b"three".to_vec()];
+        let mut buf = b"already-consumed".to_vec();
+        let offset_start = buf.len();
+        for m in &messages {
+            client.encrypt_into(&mut buf, m).unwrap();
+        }
+
+        let mut offset = offset_start;
+        let mut decoded = Vec::new();
+        loop {
+            let msg = server
+                .poll_frame_at(&mut buf, offset)
+                .unwrap()
+                .map(<[u8]>::to_vec);
+            match msg {
+                Some(m) => {
+                    offset += server.take_consumed();
+                    decoded.push(m);
+                },
+                None => break,
+            }
+        }
+        assert_eq!(decoded, messages, "plaintext={plaintext}");
+        assert_eq!(offset, buf.len(), "cursor consumed every frame");
+        assert_eq!(&buf[..offset_start], b"already-consumed");
+    }
+}
+
 #[test]
 fn session_prefixed_roundtrip() {
     for plaintext in [false, true] {

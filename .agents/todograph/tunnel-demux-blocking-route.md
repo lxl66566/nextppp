@@ -1,12 +1,13 @@
 ---
 id: tunnel-demux-blocking-route
 description: Stop the tunnel demux from awaiting a full per-stream event queue (freezes the whole tunnel)
-status: open
+status: done
 priority: 0
 type: task
 tags: [fix, common]
 created_at: 2026-12-22T08:36:12.9648598Z
-updated_at: 2026-12-22T08:36:12.9648598Z
+updated_at: 2026-12-22T14:03:37.516982631Z
+done_at: 2026-12-22T14:03:37.516982631Z
 ---
 ## Current state
 
@@ -26,3 +27,8 @@ Never block the demux on a stream:
 - return the payload ownership to the pump without the extra `to_vec()` copy (pairs with
   `frame-zero-copy`)
 - regression test: one stalled stream on a tunnel must not delay another stream's frames
+
+## Done (v0.3.0-alpha.1)
+- route()/route_event() no longer await stream sends: StreamSender mailbox is non-blocking with a 1 MiB byte budget; overflowing or detached consumers get CLOSE and registry removal, and the demux yields per frame.
+- 32-frame try_send abort was rejected: it killed healthy bulk streams under scheduler bursts in loopback throughput.
+- Regression test covers a stalled stream not delaying siblings on the same tunnel.

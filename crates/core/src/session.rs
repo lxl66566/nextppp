@@ -36,13 +36,15 @@ pub struct Session<R = StdRng> {
     tx: TxCore<R>,
     rx: RxCore,
     session_id: SessionId,
-    /// Binary frame whose 3-byte header was already consumed from the
-    /// caller's buffer but whose body is still incomplete: the header
-    /// decrypt advances the protocol cipher exactly once per frame, so the
-    /// parsed `(len, header_kf)` must be stashed until the body arrives.
+    /// Binary frame whose 3-byte header was already parsed (the bytes stay
+    /// in the caller's buffer) but whose body is still incomplete: the
+    /// header decrypt advances the protocol cipher exactly once per frame,
+    /// so the parsed `(len, header_kf)` must be stashed until the body
+    /// arrives.
     pending_binary: Option<(usize, u32)>,
     /// Bytes of the caller's buffer occupied by the last frame returned
-    /// from [`Self::poll_frame`]; drained via [`Self::take_consumed`].
+    /// from [`Self::poll_frame`] (including the binary header); advanced
+    /// past via [`Self::take_consumed`].
     consumed: usize,
 }
 
@@ -90,25 +92,38 @@ impl<R: Rng> Session<R> {
     /// (read more). On success the returned slice borrows `buf` (binary
     /// framing, decrypted in place) or an internal scratch (base94
     /// framing); the frame's wire bytes stay in `buf` until the caller
-    /// drops the borrow and drains `self.take_consumed()` bytes off the
-    /// front.
+    /// drops the borrow and advances past `self.take_consumed()` bytes.
     ///
     /// A failed poll may have advanced cipher state (the binary header
     /// must be decrypted to learn the frame length); like the streaming
     /// path, any error means the session is desynced and must be dropped.
     #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "Session"))]
-    pub fn poll_frame<'a>(&'a mut self, buf: &'a mut Vec<u8>) -> Result<Option<&'a [u8]>> {
+    pub fn poll_frame<'a>(&'a mut self, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>> {
+        self.poll_frame_at(buf, 0)
+    }
+
+    /// [`Self::poll_frame`] with a read cursor: decodes starting at
+    /// `buf[offset..]`, leaving the already-consumed prefix in place so
+    /// the caller does not memmove the buffer per frame.
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "Session"))]
+    pub fn poll_frame_at<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+        offset: usize,
+    ) -> Result<Option<&'a [u8]>> {
         poll_frame_impl(
             &mut self.rx,
             &mut self.pending_binary,
             &mut self.consumed,
             buf,
+            offset,
         )
     }
 
-    /// Bytes of the caller's buffer occupied by the last frame from
-    /// [`Self::poll_frame`]; the caller drains this many bytes off the
-    /// front once the returned borrow ends.
+    /// Wire bytes of the last frame from [`Self::poll_frame`] /
+    /// [`Self::poll_frame_at`] (including the binary header). The caller
+    /// advances its cursor by this many bytes once the returned borrow
+    /// ends.
     pub fn take_consumed(&mut self) -> usize {
         std::mem::take(&mut self.consumed)
     }
@@ -169,12 +184,23 @@ pub struct SessionRx {
 impl SessionRx {
     /// See [`Session::poll_frame`].
     #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "SessionRx"))]
-    pub fn poll_frame<'a>(&'a mut self, buf: &'a mut Vec<u8>) -> Result<Option<&'a [u8]>> {
+    pub fn poll_frame<'a>(&'a mut self, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>> {
+        self.poll_frame_at(buf, 0)
+    }
+
+    /// See [`Session::poll_frame_at`].
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "SessionRx"))]
+    pub fn poll_frame_at<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+        offset: usize,
+    ) -> Result<Option<&'a [u8]>> {
         poll_frame_impl(
             &mut self.core,
             &mut self.pending_binary,
             &mut self.consumed,
             buf,
+            offset,
         )
     }
 
@@ -197,19 +223,21 @@ fn poll_frame_impl<'a>(
     rx: &'a mut RxCore,
     pending_binary: &'a mut Option<(usize, u32)>,
     consumed: &'a mut usize,
-    buf: &'a mut Vec<u8>,
+    buf: &'a mut [u8],
+    offset: usize,
 ) -> Result<Option<&'a [u8]>> {
+    debug_assert!(offset <= buf.len());
     if !rx.handshaked || rx.key.plaintext {
         // base94 envelope: the header is unencrypted, so the frame
         // length can be peeked without touching cipher state.
-        let Some(total) = rx.b94.peek_frame_len(buf)? else {
+        let Some(total) = rx.b94.peek_frame_len(&buf[offset..])? else {
             return Ok(None);
         };
-        if buf.len() < total {
+        if buf.len() - offset < total {
             return Ok(None);
         }
         rx.b94
-            .decode_packet_into(&mut rx.scratch_body, &buf[..total])?;
+            .decode_packet_into(&mut rx.scratch_body, &buf[offset..offset + total])?;
         let msg = decrypt_tail(
             &rx.key,
             &mut rx.protocol_rx,
@@ -220,30 +248,32 @@ fn poll_frame_impl<'a>(
         *consumed = total;
         Ok(Some(msg))
     } else {
-        // Binary framing: decrypt the header once the 3 bytes are in
-        // (consuming them off the buffer), then wait for the body.
+        // Binary framing: decrypt the header once the 3 bytes are in,
+        // then wait for the body. The header stays at `buf[offset..]` so
+        // the caller's cursor skips the whole frame in one step.
         let (len, header_kf) = if let Some(pending) = *pending_binary {
             pending
         } else {
-            if buf.len() < HEADER_SIZE {
+            if buf.len() - offset < HEADER_SIZE {
                 return Ok(None);
             }
-            let header: [u8; HEADER_SIZE] = buf[..HEADER_SIZE].try_into().expect("length checked");
+            let header: [u8; HEADER_SIZE] = buf[offset..offset + HEADER_SIZE]
+                .try_into()
+                .expect("length checked");
             let (len, header_kf) =
                 parse_binary_header(rx.key.kf, &mut rx.protocol_rx, header, None)?;
-            buf.drain(..HEADER_SIZE);
             *pending_binary = Some((len, header_kf));
             (len, header_kf)
         };
-        if buf.len() < len {
+        if buf.len() - offset < HEADER_SIZE + len {
             return Ok(None);
         }
         let flags = effective_flags(&rx.key, rx.handshaked);
-        let body = &mut buf[..len];
+        let body = &mut buf[offset + HEADER_SIZE..offset + HEADER_SIZE + len];
         payload_deobfuscate(body, &flags, header_kf, rx.key.kf);
         rx.transport_rx.apply(body);
         *pending_binary = None;
-        *consumed = len;
+        *consumed = HEADER_SIZE + len;
         Ok(Some(body))
     }
 }

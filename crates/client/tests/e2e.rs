@@ -9,7 +9,7 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -61,6 +61,27 @@ fn start_echo() -> SocketAddr {
         }
     });
     addr
+}
+
+/// Target that writes continuously until the peer closes, setting the
+/// shared flag when a connection aborts.
+fn start_firehose() -> (SocketAddr, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let aborted = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&aborted);
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let flag = Arc::clone(&flag);
+            thread::spawn(move || {
+                let mut conn = conn;
+                let chunk = vec![0x5a_u8; 64 * 1024];
+                while conn.write_all(&chunk).is_ok() {}
+                flag.store(true, Ordering::Relaxed);
+            });
+        }
+    });
+    (addr, aborted)
 }
 
 fn start_server() -> SocketAddr {
@@ -878,4 +899,32 @@ fn tunnel_death_fails_streams_and_pool_recovers() {
     wait_until("pool recovery", || handshakes.load(Ordering::Relaxed) >= 2);
     let rep = socks5_connect_rep(client, &Host::Ip("127.0.0.1".parse().unwrap()), echo.port());
     assert_eq!(rep, 0x00, "recovered pool must accept new streams");
+}
+
+/// Regression: a local app that stops reading one stream fills its
+/// inbound event mailbox past the byte budget. The demux must abort only
+/// that stream instead of parking the tunnel and delaying every sibling
+/// stream.
+#[test]
+fn stalled_stream_does_not_block_sibling() {
+    let (firehose, aborted) = start_firehose();
+    let echo = start_echo();
+    let server = start_server();
+    let client = start_client_with(server, 0, 1);
+    let target = Host::Ip("127.0.0.1".parse().unwrap());
+
+    let stalled = socks5_connect(client, &target, firehose.port());
+    // The stalled target connection is torn down once the demux aborts the
+    // slow stream, proving the queue actually filled and got dropped.
+    wait_until("stalled stream abort", || aborted.load(Ordering::Relaxed));
+
+    let t0 = Instant::now();
+    let mut sibling = socks5_connect(client, &target, echo.port());
+    echo_roundtrip(&mut sibling, b"sibling rides the same tunnel");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "sibling stream delayed by the stalled stream ({:?})",
+        t0.elapsed()
+    );
+    drop(stalled);
 }

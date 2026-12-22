@@ -11,8 +11,8 @@
 use std::{net::TcpListener, thread};
 
 use nextppp_common::{
-    mux::{FrameKind, encode_varint, parse_frame},
-    tunnel::{FrameReader, OutFrame, TxWire, run_writer},
+    mux::{FrameKind, encode_varint},
+    tunnel::{BufferPool, FrameError, FrameReader, OutFrame, TxWire, run_writer},
 };
 use nextppp_core::{Error, ObfuscationKey, SessionRole, SessionRx, SessionTx, Transmission};
 use tokio::sync::mpsc;
@@ -56,8 +56,13 @@ async fn writer_reader_roundtrip_mixed_sizes() {
     drop(c_rd);
 
     let (out_tx, out_rx) = mpsc::channel::<OutFrame>(256);
-    let writer = tokio::spawn(run_writer(TxWire::Session(Box::new(c_txs)), c_wr, out_rx));
-    let mut reader = FrameReader::new(s_rxs, s_rd);
+    let writer = tokio::spawn(run_writer(
+        TxWire::Session(Box::new(c_txs)),
+        c_wr,
+        out_rx,
+        BufferPool::default(),
+    ));
+    let mut reader = FrameReader::new(s_rxs, s_rd, BufferPool::default());
 
     let payloads: Vec<Vec<u8>> = vec![
         b"one".to_vec(),
@@ -72,10 +77,9 @@ async fn writer_reader_roundtrip_mixed_sizes() {
             .unwrap();
     }
     for (i, p) in payloads.iter().enumerate() {
-        let msg = reader.next().await.unwrap().expect("frame");
-        let (kind, sid, payload) = parse_frame(&msg).unwrap();
+        let frame = reader.next().await.unwrap().expect("frame");
         assert_eq!(
-            (kind, sid, payload),
+            (frame.kind, frame.stream, &frame.payload[..]),
             (FrameKind::Data, i as u32 + 1, &p[..])
         );
     }
@@ -98,8 +102,13 @@ async fn backlog_is_batched_but_order_preserved() {
     const N: u32 = 500;
 
     let (out_tx, out_rx) = mpsc::channel::<OutFrame>(4096);
-    tokio::spawn(run_writer(TxWire::Session(Box::new(c_txs)), c_wr, out_rx));
-    let mut reader = FrameReader::new(s_rxs, s_rd);
+    tokio::spawn(run_writer(
+        TxWire::Session(Box::new(c_txs)),
+        c_wr,
+        out_rx,
+        BufferPool::default(),
+    ));
+    let mut reader = FrameReader::new(s_rxs, s_rd, BufferPool::default());
 
     for i in 0..N {
         out_tx
@@ -112,11 +121,10 @@ async fn backlog_is_batched_but_order_preserved() {
             .unwrap();
     }
     for i in 0..N {
-        let msg = reader.next().await.unwrap().expect("frame");
-        let (kind, sid, payload) = parse_frame(&msg).unwrap();
-        assert_eq!(kind, FrameKind::Data);
-        assert_eq!(sid, i);
-        assert_eq!(payload, format!("frame-{i}").as_bytes());
+        let frame = reader.next().await.unwrap().expect("frame");
+        assert_eq!(frame.kind, FrameKind::Data);
+        assert_eq!(frame.stream, i);
+        assert_eq!(frame.payload, format!("frame-{i}").as_bytes());
     }
 }
 
@@ -128,10 +136,20 @@ async fn bidirectional_simultaneous() {
 
     let (c_tx, c_rx) = mpsc::channel::<OutFrame>(256);
     let (s_tx, s_rx) = mpsc::channel::<OutFrame>(256);
-    tokio::spawn(run_writer(TxWire::Session(Box::new(c_txs)), c_wr, c_rx));
-    tokio::spawn(run_writer(TxWire::Session(Box::new(s_txs)), s_wr, s_rx));
-    let mut client_reader = FrameReader::new(c_rxs, c_rd);
-    let mut server_reader = FrameReader::new(s_rxs, s_rd);
+    tokio::spawn(run_writer(
+        TxWire::Session(Box::new(c_txs)),
+        c_wr,
+        c_rx,
+        BufferPool::default(),
+    ));
+    tokio::spawn(run_writer(
+        TxWire::Session(Box::new(s_txs)),
+        s_wr,
+        s_rx,
+        BufferPool::default(),
+    ));
+    let mut client_reader = FrameReader::new(c_rxs, c_rd, BufferPool::default());
+    let mut server_reader = FrameReader::new(s_rxs, s_rd, BufferPool::default());
 
     let up = tokio::spawn(async move {
         for i in 0..100u32 {
@@ -171,8 +189,13 @@ async fn prefix_framing_roundtrip_and_clean_eof() {
     drop(a_r);
 
     let (out_tx, out_rx) = mpsc::channel::<OutFrame>(256);
-    let writer = tokio::spawn(run_writer(TxWire::Prefix, a_w, out_rx));
-    let mut reader = FrameReader::prefix(b_r);
+    let writer = tokio::spawn(run_writer(
+        TxWire::Prefix,
+        a_w,
+        out_rx,
+        BufferPool::default(),
+    ));
+    let mut reader = FrameReader::prefix(b_r, BufferPool::default());
 
     let payloads: Vec<Vec<u8>> = vec![
         b"one".to_vec(),
@@ -187,10 +210,9 @@ async fn prefix_framing_roundtrip_and_clean_eof() {
             .unwrap();
     }
     for (i, p) in payloads.iter().enumerate() {
-        let msg = reader.next().await.unwrap().expect("frame");
-        let (kind, sid, payload) = parse_frame(&msg).unwrap();
+        let frame = reader.next().await.unwrap().expect("frame");
         assert_eq!(
-            (kind, sid, payload),
+            (frame.kind, frame.stream, &frame.payload[..]),
             (FrameKind::Data, i as u32 + 1, &p[..])
         );
     }
@@ -208,9 +230,12 @@ async fn prefix_rejects_malformed_lengths() {
         let (a, b) = tokio::io::duplex(64);
         let (_a_r, mut a_w) = tokio::io::split(a);
         let (b_r, _b_w) = tokio::io::split(b);
-        let mut reader = FrameReader::prefix(b_r);
+        let mut reader = FrameReader::prefix(b_r, BufferPool::default());
         a_w.write_all(bytes).await.unwrap();
-        reader.next().await.unwrap_err()
+        match reader.next().await.unwrap_err() {
+            FrameError::Wire(e) => e,
+            FrameError::Mux(e) => panic!("unexpected mux error: {e}"),
+        }
     }
 
     // Zero-length message.

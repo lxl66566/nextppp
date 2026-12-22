@@ -24,7 +24,7 @@ use aggligator::{
 };
 use nextppp_common::{
     link::{LinkReadHalf, LinkWriteHalf, bond_cfg, split_link},
-    tunnel::{FrameReader, TxWire},
+    tunnel::{BufferPool, FrameReader, TxWire},
 };
 use nextppp_core::{Error as CoreError, SessionRole};
 use spdlog::prelude::*;
@@ -148,10 +148,12 @@ impl TunnelDialer for BondDialer {
             "bond channel {id:016x} established over {live}/{} links",
             bond.links
         );
+        let pool = BufferPool::default();
         Ok(TunnelEnds {
-            reader: FrameReader::prefix(rh),
+            reader: FrameReader::prefix(rh, pool.clone()),
             writer: TxWire::Prefix,
             write: wh,
+            pool,
             id,
             teardown: Some(Box::new(move || terminator.terminate())),
             ctx: Some(Box::new(control)),

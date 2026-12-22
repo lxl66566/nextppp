@@ -41,9 +41,12 @@ use anyhow::Context;
 use nextppp_common::{
     addr::{Host, ProxyAddr},
     fmt_duration,
-    mux::{FrameKind, REPLY_OK, StreamId, parse_frame},
+    mux::{FrameKind, REPLY_OK, StreamId},
     pump,
-    tunnel::{FrameReader, OutFrame, STREAM_SEND_TIMEOUT, StreamEvent, TxWire, run_writer},
+    tunnel::{
+        BufferPool, FrameReader, OutFrame, StreamEvent, StreamEvents, StreamRegistry, TxWire,
+        route_stream, run_writer, stream_channel,
+    },
 };
 use nextppp_core::{Session, SessionRole, Transmission};
 use spdlog::prelude::*;
@@ -56,9 +59,6 @@ use crate::ClientRuntime;
 
 /// Per-tunnel outbound channel bound (frames).
 const OUTBOUND_BOUND: usize = 256;
-
-/// Per-stream event channel bound (frames).
-const STREAM_BOUND: usize = 32;
 
 /// Delay between pool refill rounds while dials keep failing.
 const DIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -78,6 +78,8 @@ struct RefusedTarget(String);
 /// One dialed tunnel: the carrier halves, the mux wire framing and the
 /// lifecycle hooks the pool cannot know about.
 pub struct TunnelEnds<R, W> {
+    /// Shared payload buffer pool of the tunnel.
+    pub pool: BufferPool,
     /// Carrier read half wrapped in its mux frame reader.
     pub reader: FrameReader<R>,
     /// Mux wire framing of the carrier (session or length-prefix).
@@ -143,10 +145,12 @@ impl TunnelDialer for PlainDialer {
         let sock = tokio::net::TcpStream::from_std(io).context("tunnel stream from_std")?;
         let (stx, srx) = session.split();
         let (rh, wh) = sock.into_split();
+        let pool = BufferPool::default();
         Ok(TunnelEnds {
-            reader: FrameReader::new(srx, rh),
+            reader: FrameReader::new(srx, rh, pool.clone()),
             writer: TxWire::Session(Box::new(stx)),
             write: wh,
+            pool,
             id,
             teardown: None,
             ctx: None,
@@ -328,8 +332,10 @@ impl<D: TunnelDialer> Pool<D> {
 pub struct Tunnel {
     /// Server-assigned session id (log correlation).
     id: u128,
+    /// Shared payload buffer pool of this tunnel's streams.
+    buffers: BufferPool,
     out: mpsc::Sender<OutFrame>,
-    registry: Mutex<HashMap<StreamId, mpsc::Sender<StreamEvent>>>,
+    registry: StreamRegistry,
     pending: Mutex<HashMap<StreamId, oneshot::Sender<bool>>>,
     next_stream: AtomicU32,
     /// Open streams; drives least-loaded assignment and the per-tunnel cap.
@@ -408,7 +414,7 @@ impl Tunnel {
         let deadline = Instant::now() + budget;
         let sid = self.alloc_stream();
         let (reply_tx, reply_rx) = oneshot::channel();
-        let (ev_tx, ev_rx) = mpsc::channel(STREAM_BOUND);
+        let (ev_tx, ev_rx) = stream_channel();
         self.pending.lock().unwrap().insert(sid, reply_tx);
         self.registry.lock().unwrap().insert(sid, ev_tx);
         self.streams.fetch_add(1, Ordering::Relaxed);
@@ -463,7 +469,7 @@ pub struct Stream {
     sid: StreamId,
     tunnel: Arc<Tunnel>,
     /// Incoming events from the tunnel demux (moved into the pump).
-    pub events: mpsc::Receiver<StreamEvent>,
+    pub events: StreamEvents,
     graceful: bool,
 }
 
@@ -480,13 +486,20 @@ impl Stream {
         &self.tunnel.out
     }
 
+    /// Shared payload buffer pool of the owning tunnel.
+    #[must_use]
+    pub fn buffer_pool(&self) -> BufferPool {
+        self.tunnel.buffers.clone()
+    }
+
     /// Moves the event receiver out for the pump (the stream handle stays
     /// in charge of deregistration).
     #[must_use]
-    pub fn take_events(&mut self) -> mpsc::Receiver<StreamEvent> {
+    pub fn take_events(&mut self) -> StreamEvents {
         // The placeholder channel is never used: the pump owns the real
         // receiver for the rest of the stream's life.
-        std::mem::replace(&mut self.events, mpsc::channel(1).1)
+        let (_, placeholder) = stream_channel();
+        std::mem::replace(&mut self.events, placeholder)
     }
 
     /// Marks a clean both-directions close; suppresses the drop-time CLOSE.
@@ -638,9 +651,15 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (out_tx, out_rx) = mpsc::channel(OUTBOUND_BOUND);
-    let writer = tokio::spawn(run_writer(ends.writer, ends.write, out_rx));
+    let writer = tokio::spawn(run_writer(
+        ends.writer,
+        ends.write,
+        out_rx,
+        ends.pool.clone(),
+    ));
     let tunnel = Arc::new(Tunnel {
         id: ends.id,
+        buffers: ends.pool,
         out: out_tx,
         registry: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
@@ -668,38 +687,48 @@ async fn run_reader<R: AsyncRead + Unpin>(
     loop {
         tokio::select! {
             frame = reader.next() => match frame {
-                Ok(Some(msg)) => match parse_frame(&msg) {
-                    Ok((FrameKind::Reply, sid, payload)) => {
-                        let tx = tunnel.pending.lock().unwrap().remove(&sid);
-                        if let Some(tx) = tx {
-                            let _ = tx.send(payload.first() == Some(&REPLY_OK));
-                        }
-                    },
-                    Ok((FrameKind::Data, sid, payload)) => {
-                        route_event(&tunnel, sid, StreamEvent::Data(payload.to_vec())).await;
-                    },
-                    Ok((FrameKind::Eof, sid, _)) => {
-                        route_event(&tunnel, sid, StreamEvent::Eof).await;
-                    },
-                    Ok((FrameKind::Close, sid, _)) => {
-                        // Dropping the sender ends the stream's pump.
-                        tunnel.registry.lock().unwrap().remove(&sid);
-                    },
-                    Ok((FrameKind::Open, ..)) => {
-                        warn!("{subject} server sent OPEN (role violation)");
-                        break;
-                    },
-                    Err(e) => {
-                        warn!("{subject} bad mux frame: {e}");
-                        break;
-                    },
+                Ok(Some(frame)) => {
+                    match frame.kind {
+                        FrameKind::Reply => {
+                            let tx = tunnel.pending.lock().unwrap().remove(&frame.stream);
+                            if let Some(tx) = tx {
+                                let _ = tx.send(frame.payload.first() == Some(&REPLY_OK));
+                            }
+                        },
+                        FrameKind::Data => route_stream(
+                            &tunnel.registry,
+                            frame.stream,
+                            StreamEvent::Data(frame.payload),
+                            &tunnel.out,
+                        ),
+                        FrameKind::Eof => {
+                            route_stream(
+                                &tunnel.registry,
+                                frame.stream,
+                                StreamEvent::Eof,
+                                &tunnel.out,
+                            );
+                        },
+                        FrameKind::Close => {
+                            // Dropping the sender ends the stream's pump.
+                            tunnel.registry.lock().unwrap().remove(&frame.stream);
+                        },
+                        FrameKind::Open => {
+                            warn!("{subject} server sent OPEN (role violation)");
+                            break;
+                        },
+                    }
+                    // A ready tunnel socket keeps the reader runnable
+                    // continuously; yield so per-stream pumps drain their
+                    // mailboxes on a CPU-bound runtime.
+                    tokio::task::yield_now().await;
                 },
                 Ok(None) => {
                     debug!("{subject} closed (eof)");
                     break;
                 },
                 Err(e) => {
-                    if pump::is_routine_core(&e) {
+                    if e.is_routine() {
                         debug!("{subject} read ended: {e}");
                     } else {
                         warn!("{subject} read failed: {e}");
@@ -715,31 +744,6 @@ async fn run_reader<R: AsyncRead + Unpin>(
     }
     writer.abort();
     tunnel.mark_dead();
-}
-
-/// Routes one event to a stream pump, bouncing CLOSE on unknown/dead
-/// streams so the server's registry cannot leak after a close race. A
-/// consumer that stops draining its channel closes only its own stream
-/// (see [`STREAM_SEND_TIMEOUT`]) instead of parking the demux.
-async fn route_event(tunnel: &Tunnel, sid: StreamId, ev: StreamEvent) {
-    let tx = tunnel.registry.lock().unwrap().get(&sid).cloned();
-    match tx {
-        Some(tx) => {
-            if let Ok(res) = tokio::time::timeout(STREAM_SEND_TIMEOUT, tx.send(ev)).await {
-                if res.is_err() {
-                    tunnel.registry.lock().unwrap().remove(&sid);
-                    let _ = tunnel.out.try_send(OutFrame::bare(FrameKind::Close, sid));
-                }
-            } else {
-                tunnel.registry.lock().unwrap().remove(&sid);
-                let _ = tunnel.out.try_send(OutFrame::bare(FrameKind::Close, sid));
-                debug!("stream {sid} stalled, closed");
-            }
-        },
-        None => {
-            let _ = tunnel.out.try_send(OutFrame::bare(FrameKind::Close, sid));
-        },
-    }
 }
 
 /// Pool maintainer: keeps `pool_size` live tunnels. Refill rounds are

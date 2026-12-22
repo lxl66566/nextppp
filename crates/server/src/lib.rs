@@ -18,10 +18,9 @@
 //! - `debug`: accepted sockets and other high-volume detail.
 
 use std::{
-    collections::HashMap,
     net::TcpStream,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -32,9 +31,12 @@ use nextppp_common::{
     addr::ProxyAddr,
     config::{ObfuscationConfig, ServerConfig, SocketConfig},
     fmt::{fmt_bytes, fmt_duration},
-    mux::{FrameKind, REPLY_OK, REPLY_REFUSED, StreamId, parse_frame},
+    mux::{FrameKind, REPLY_OK, REPLY_REFUSED, StreamId},
     pump, shutdown,
-    tunnel::{self, FrameReader, OutFrame, STREAM_SEND_TIMEOUT, StreamEvent, TxWire},
+    tunnel::{
+        self, BufferPool, FrameReader, OutFrame, StreamEvent, StreamEvents, StreamRegistry, TxWire,
+        route_stream, stream_channel,
+    },
 };
 use nextppp_core::{ObfuscationKey, Session, SessionRole, Transmission};
 use rand::Rng;
@@ -49,9 +51,6 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 /// Per-tunnel outbound channel bound (frames); a full channel backpressures
 /// every stream's local reader on this tunnel.
 const OUTBOUND_BOUND: usize = 256;
-
-/// Per-stream event channel bound (frames).
-const STREAM_BOUND: usize = 32;
 
 /// How often the accept loop polls the shutdown flag (the signal handler's
 /// wake-up connect makes this a fallback, not the trigger).
@@ -170,7 +169,7 @@ fn should_log_failure(n: u64) -> bool {
 /// Per-tunnel stream registry: the demux loop routes events to stream
 /// pumps through these senders. Dropping the map (tunnel teardown) closes
 /// every channel, which breaks every pump out of its `select!`.
-type Registry = Arc<Mutex<HashMap<StreamId, mpsc::Sender<StreamEvent>>>>;
+type Registry = Arc<StreamRegistry>;
 
 /// Accept loop; blocks the calling thread forever. One listen port serves
 /// both session roles: plain mux tunnels and bond links (aggregated-tunnel
@@ -457,15 +456,17 @@ async fn run_tunnel(
 ) {
     let (stx, srx) = session.split();
     let (rh, wh) = stream.into_split();
+    let pool = BufferPool::default();
     let (out_tx, out_rx) = mpsc::channel::<OutFrame>(OUTBOUND_BOUND);
     let mut writer = tokio::spawn(tunnel::run_writer(
         TxWire::Session(Box::new(stx)),
         wh,
         out_rx,
+        pool.clone(),
     ));
-    let reader = FrameReader::new(srx, rh);
+    let reader = FrameReader::new(srx, rh, pool.clone());
     let subject = format!("session {sid:016x} ({peer})");
-    run_demux(reader, &mut writer, out_tx, rt, &subject, stats).await;
+    run_demux(reader, &mut writer, out_tx, rt, &subject, stats, pool).await;
 }
 
 /// Shared demux loop of plain and bonded tunnels: routes frames from any
@@ -477,46 +478,55 @@ async fn run_demux<R: AsyncRead + Unpin>(
     rt: &ServerRuntime,
     subject: &str,
     stats: &Arc<ServerStats>,
+    pool: BufferPool,
 ) {
     let registry = Registry::default();
+    let ctx = StreamCtx {
+        rt: rt.clone(),
+        registry: Arc::clone(&registry),
+        stats: Arc::clone(stats),
+        pool,
+        subject: subject.to_owned(),
+    };
     loop {
         tokio::select! {
             frame = reader.next() => match frame {
-                Ok(Some(msg)) => match parse_frame(&msg) {
-                    Ok((FrameKind::Open, stream, payload)) => handle_open(
-                        &registry,
-                        rt,
-                        stream,
-                        payload,
-                        &out_tx,
-                        stats,
-                        subject,
-                    ),
-                    Ok((FrameKind::Data, stream, payload)) => {
-                        route(&registry, stream, StreamEvent::Data(payload.to_vec()), &out_tx)
-                            .await;
-                    },
-                    Ok((FrameKind::Eof, stream, _)) => {
-                        route(&registry, stream, StreamEvent::Eof, &out_tx).await;
-                    },
-                    Ok((FrameKind::Close, stream, _)) => {
-                        registry.lock().unwrap().remove(&stream);
-                    },
-                    Ok((FrameKind::Reply, ..)) => {
-                        warn!("{subject} unexpected REPLY frame (client role violation)");
-                        break;
-                    },
-                    Err(e) => {
-                        warn!("{subject} bad mux frame: {e}");
-                        break;
-                    },
+                Ok(Some(frame)) => {
+                    match frame.kind {
+                        FrameKind::Open => handle_open(
+                            &ctx,
+                            frame.stream,
+                            &frame.payload,
+                            &out_tx,
+                        ),
+                        FrameKind::Data => route_stream(
+                            &registry,
+                            frame.stream,
+                            StreamEvent::Data(frame.payload),
+                            &out_tx,
+                        ),
+                        FrameKind::Eof => {
+                            route_stream(&registry, frame.stream, StreamEvent::Eof, &out_tx);
+                        },
+                        FrameKind::Close => {
+                            registry.lock().unwrap().remove(&frame.stream);
+                        },
+                        FrameKind::Reply => {
+                            warn!("{subject} unexpected REPLY frame (client role violation)");
+                            break;
+                        },
+                    }
+                    // A ready tunnel socket keeps the demux runnable
+                    // continuously; yield so per-stream pumps drain their
+                    // mailboxes on a CPU-bound runtime.
+                    tokio::task::yield_now().await;
                 },
                 Ok(None) => {
                     debug!("{subject} tunnel closed (eof)");
                     break;
                 },
                 Err(e) => {
-                    if pump::is_routine_core(&e) {
+                    if e.is_routine() {
                         debug!("{subject} tunnel read ended: {e}");
                     } else {
                         warn!("{subject} tunnel read failed: {e}");
@@ -535,57 +545,32 @@ async fn run_demux<R: AsyncRead + Unpin>(
     // stream tasks break out of pump_stream and drop their targets.
 }
 
-/// Routes one event to a stream pump, bouncing CLOSE on unknown/dead
-/// streams so the peer's registry cannot leak after a close race. A
-/// consumer that stops draining its channel closes only its own stream
-/// (see [`STREAM_SEND_TIMEOUT`]) instead of parking the demux.
-async fn route(
-    registry: &Registry,
-    stream: StreamId,
-    ev: StreamEvent,
-    out: &mpsc::Sender<OutFrame>,
-) {
-    let tx = registry.lock().unwrap().get(&stream).cloned();
-    match tx {
-        Some(tx) => {
-            if let Ok(res) = tokio::time::timeout(STREAM_SEND_TIMEOUT, tx.send(ev)).await {
-                if res.is_err() {
-                    registry.lock().unwrap().remove(&stream);
-                    let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
-                }
-            } else {
-                registry.lock().unwrap().remove(&stream);
-                let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
-                debug!("stream {stream} stalled, closed");
-            }
-        },
-        None => {
-            let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
-        },
-    }
+/// Per-tunnel context shared by every stream task.
+#[derive(Clone)]
+struct StreamCtx {
+    rt: ServerRuntime,
+    registry: Registry,
+    stats: Arc<ServerStats>,
+    pool: BufferPool,
+    subject: String,
 }
 
 /// Handles one OPEN frame: validates, registers and spawns the stream.
-fn handle_open(
-    registry: &Registry,
-    rt: &ServerRuntime,
-    stream: StreamId,
-    payload: &[u8],
-    out: &mpsc::Sender<OutFrame>,
-    stats: &Arc<ServerStats>,
-    subject: &str,
-) {
+fn handle_open(ctx: &StreamCtx, stream: StreamId, payload: &[u8], out: &mpsc::Sender<OutFrame>) {
     {
-        let reg = registry.lock().unwrap();
+        let reg = ctx.registry.lock().unwrap();
         if reg.contains_key(&stream) {
-            debug!("{subject} duplicate stream id {stream}");
+            debug!("{} duplicate stream id {stream}", ctx.subject);
             let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
             return;
         }
-        if let Some(cap) = rt.max_streams_per_conn
+        if let Some(cap) = ctx.rt.max_streams_per_conn
             && reg.len() as u64 >= cap
         {
-            debug!("{subject} stream {stream} rejected: per-tunnel stream limit {cap}");
+            debug!(
+                "{} stream {stream} rejected: per-tunnel stream limit {cap}",
+                ctx.subject
+            );
             let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
             return;
         }
@@ -593,43 +578,31 @@ fn handle_open(
     let addr = match ProxyAddr::decode(payload) {
         Ok(addr) => addr,
         Err(e) => {
-            warn!("{subject} bad OPEN frame: {e}");
+            warn!("{} bad OPEN frame: {e}", ctx.subject);
             let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
             return;
         },
     };
-    let (ev_tx, ev_rx) = mpsc::channel(STREAM_BOUND);
-    registry.lock().unwrap().insert(stream, ev_tx);
-    tokio::spawn(handle_stream(
-        addr,
-        stream,
-        ev_rx,
-        out.clone(),
-        rt.clone(),
-        Arc::clone(registry),
-        Arc::clone(stats),
-        subject.to_owned(),
-    ));
+    let (ev_tx, ev_rx) = stream_channel();
+    ctx.registry.lock().unwrap().insert(stream, ev_tx);
+    tokio::spawn(handle_stream(addr, stream, ev_rx, out.clone(), ctx.clone()));
 }
 
 /// One proxied stream: connect the target, REPLY, then pump.
 async fn handle_stream(
     addr: ProxyAddr,
     stream: StreamId,
-    events: mpsc::Receiver<StreamEvent>,
+    events: StreamEvents,
     out: mpsc::Sender<OutFrame>,
-    rt: ServerRuntime,
-    registry: Registry,
-    stats: Arc<ServerStats>,
-    subject: String,
+    ctx: StreamCtx,
 ) {
     let target = format!("{}:{}", addr.host.to_display(), addr.port);
     let started = Instant::now();
     let sock = match tunnel::tcp_connect(
         addr.host.clone(),
         addr.port,
-        rt.connect_timeout,
-        Arc::clone(&rt.dns),
+        ctx.rt.connect_timeout,
+        Arc::clone(&ctx.rt.dns),
     )
     .await
     {
@@ -637,11 +610,14 @@ async fn handle_stream(
         Err(e) => {
             // Refused targets are client-side routing issues, not server
             // faults: info, not warn.
-            info!("{subject} stream {stream} connect {target} failed: {e}");
+            info!(
+                "{} stream {stream} connect {target} failed: {e}",
+                ctx.subject
+            );
             let _ = out
                 .send(OutFrame::new(FrameKind::Reply, stream, vec![REPLY_REFUSED]))
                 .await;
-            registry.lock().unwrap().remove(&stream);
+            ctx.registry.lock().unwrap().remove(&stream);
             return;
         },
     };
@@ -651,27 +627,27 @@ async fn handle_stream(
         .await
         .is_err()
     {
-        registry.lock().unwrap().remove(&stream);
+        ctx.registry.lock().unwrap().remove(&stream);
         return;
     }
-    stats.sessions.fetch_add(1, Ordering::Relaxed);
-    info!("{subject} stream {stream} -> {target}");
+    ctx.stats.sessions.fetch_add(1, Ordering::Relaxed);
+    info!("{} stream {stream} -> {target}", ctx.subject);
 
-    let outcome = tunnel::pump_stream(sock, stream, events, out).await;
+    let outcome = tunnel::pump_stream(sock, stream, events, out, ctx.pool).await;
     // `local` is the target stream here, so `up` is target->client.
-    stats
+    ctx.stats
         .bytes_to_clients
         .fetch_add(outcome.up, Ordering::Relaxed);
-    stats
+    ctx.stats
         .bytes_to_targets
         .fetch_add(outcome.down, Ordering::Relaxed);
     tunnel::log_stream_close(
-        &format!("{subject} stream {stream}"),
+        &format!("{} stream {stream}", ctx.subject),
         &target,
         &outcome,
         started,
     );
-    registry.lock().unwrap().remove(&stream);
+    ctx.registry.lock().unwrap().remove(&stream);
 }
 
 #[cfg(test)]

@@ -106,11 +106,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for LinkReadHalf<R> {
                         Poll::Ready(Ok(())) => {
                             let n = rb.filled().len();
                             if n == 0 {
-                                // A parsed-but-undelivered binary frame
-                                // leaves `wire` empty (the codec drained
-                                // the 3 header bytes), so the mid-frame
-                                // state must also gate the clean-EOF
-                                // decision.
+                                // A parsed-but-incomplete binary frame
+                                // keeps the codec pending (its header stays
+                                // in `wire`), so mid-frame state gates the
+                                // clean-EOF decision alongside buffered
+                                // bytes.
                                 return if this.wire.is_empty() && !this.session.is_frame_pending() {
                                     Poll::Ready(Ok(()))
                                 } else {
@@ -358,9 +358,8 @@ mod tests {
         let res = sread.read(&mut buf).await;
         assert!(matches!(&res, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
 
-        // Header only: the codec drains the 3 header bytes, so `wire` is
-        // empty and the pending-frame state alone must flag the
-        // eof-inside-frame.
+        // Header only: the 3 header bytes stay buffered and the codec is
+        // pending, so EOF inside the frame must error.
         let (cs, cio, ss, sio) = session_pair();
         let (mut sread, _swrite) = split_link(ss, sio).unwrap();
         let (mut stx, _srx) = cs.split();

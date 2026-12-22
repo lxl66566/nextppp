@@ -7,18 +7,22 @@
 //! channel stalls the sending stream's local reader). The reader owns the
 //! rx cipher and reassembles frames from the byte stream — one `read(2)`
 //! may carry several frames or half of one, which the incremental
-//! [`SessionRx::poll_frame`] absorbs.
+//! [`SessionRx::poll_frame_at`] absorbs with a read cursor. The demux
+//! never waits on a stream: each stream has a non-blocking, byte-budgeted
+//! mailbox (see [`stream_channel`]) and a consumer that lags past the
+//! budget is aborted so the tunnel keeps serving its siblings.
 
 use std::{
+    collections::HashMap,
     io,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use nextppp_core::{BASE94_MAX_FRAME, Error, SessionRx, SessionTx};
+use nextppp_core::{BASE94_MAX_FRAME, Error, PPP_BUFFER_SIZE, SessionRx, SessionTx};
 use spdlog::prelude::*;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -28,7 +32,7 @@ use tokio::{
 
 use crate::{
     fmt::{fmt_bytes, fmt_duration},
-    mux::{FrameHeader, FrameKind, StreamId, decode_varint, encode_varint},
+    mux::{FrameHeader, FrameKind, MuxError, StreamId, decode_varint, encode_varint, parse_frame},
     pump::routine_cause,
 };
 
@@ -51,10 +55,50 @@ pub const PREFIX_MAX_FRAME: usize = BASE94_MAX_FRAME;
 /// first frame never waits for batching).
 const WRITE_BATCH: usize = 32;
 
-/// A consumer that has not drained one frame of its 32-frame event channel
-/// in 60 s is wedged; dropping its sender closes that stream while the
-/// tunnel keeps serving the rest.
-pub const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+/// Shared payload buffer pool for one tunnel: recycles DATA frame
+/// allocations between the demux, the pumps and the writer.
+#[derive(Clone, Default)]
+pub struct BufferPool {
+    inner: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl BufferPool {
+    /// Upper bound on idle buffers retained per tunnel.
+    const MAX_POOLED: usize = 16;
+
+    /// Takes an empty buffer with at least `cap` bytes of capacity.
+    fn take(&self, cap: usize) -> Vec<u8> {
+        let mut buf = self.inner.lock().unwrap().pop().unwrap_or_default();
+        buf.clear();
+        if buf.capacity() < cap {
+            buf.reserve(cap);
+        }
+        buf
+    }
+
+    /// Copies `src` into a pooled buffer; empty input yields an empty
+    /// vector without touching the pool.
+    fn copy(&self, src: &[u8]) -> Vec<u8> {
+        if src.is_empty() {
+            return Vec::new();
+        }
+        let mut buf = self.take(src.len());
+        buf.extend_from_slice(src);
+        buf
+    }
+
+    /// Returns a payload buffer once the frame using it has been written.
+    fn put(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > PPP_BUFFER_SIZE {
+            return;
+        }
+        let mut pool = self.inner.lock().unwrap();
+        if pool.len() < Self::MAX_POOLED {
+            buf.clear();
+            pool.push(buf);
+        }
+    }
+}
 
 /// One outbound mux frame queued for the tunnel writer task. The payload
 /// is moved, not copied; encryption prepends the header in place.
@@ -91,6 +135,134 @@ pub enum StreamEvent {
     Eof,
     /// Peer aborted the stream.
     Close,
+}
+
+/// Byte budget of one stream's inbound event queue. The demux never
+/// blocks on a stream: a slow local consumer may lag by up to this much
+/// (absorbing transient scheduling bursts) and is aborted above it.
+const STREAM_QUEUE_MAX: usize = 1024 * 1024;
+
+/// Handle the demux holds to feed one stream's pump without blocking.
+#[derive(Clone)]
+pub struct StreamSender {
+    events: mpsc::UnboundedSender<StreamEvent>,
+    queued: Arc<AtomicUsize>,
+    aborted: Arc<AtomicBool>,
+}
+
+/// Receiver half of a stream's event mailbox (see [`stream_channel`]).
+pub struct StreamEvents {
+    events: mpsc::UnboundedReceiver<StreamEvent>,
+    queued: Arc<AtomicUsize>,
+    aborted: Arc<AtomicBool>,
+}
+
+/// Creates the non-blocking event mailbox of one stream.
+#[must_use]
+pub fn stream_channel() -> (StreamSender, StreamEvents) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let aborted = Arc::new(AtomicBool::new(false));
+    (
+        StreamSender {
+            events: tx,
+            queued: Arc::clone(&queued),
+            aborted: Arc::clone(&aborted),
+        },
+        StreamEvents {
+            events: rx,
+            queued,
+            aborted,
+        },
+    )
+}
+
+/// Why [`StreamSender::try_push`] rejected an event.
+enum PushError {
+    /// Queued bytes would exceed [`STREAM_QUEUE_MAX`].
+    Full,
+    /// The pump dropped its receiver.
+    Closed,
+}
+
+impl StreamSender {
+    /// Queues an event without blocking; rejects at the byte budget or a
+    /// detached pump.
+    fn try_push(&self, ev: StreamEvent) -> Result<(), PushError> {
+        let len = match &ev {
+            StreamEvent::Data(data) => data.len(),
+            StreamEvent::Eof | StreamEvent::Close => 0,
+        };
+        let prev = self.queued.fetch_add(len, Ordering::Relaxed);
+        if prev.saturating_add(len) > STREAM_QUEUE_MAX {
+            self.queued.fetch_sub(len, Ordering::Relaxed);
+            return Err(PushError::Full);
+        }
+        if self.events.send(ev).is_err() {
+            self.queued.fetch_sub(len, Ordering::Relaxed);
+            return Err(PushError::Closed);
+        }
+        Ok(())
+    }
+
+    /// Stops the pump from delivering queued events (budget overflow).
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Relaxed);
+    }
+}
+
+impl StreamEvents {
+    /// Awaits the next event; `None` when the demux dropped the sender or
+    /// aborted the stream.
+    pub async fn recv(&mut self) -> Option<StreamEvent> {
+        if self.aborted.load(Ordering::Relaxed) {
+            return None;
+        }
+        let ev = self.events.recv().await?;
+        if self.aborted.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let StreamEvent::Data(data) = &ev {
+            self.queued.fetch_sub(data.len(), Ordering::Relaxed);
+        }
+        Some(ev)
+    }
+}
+
+/// Per-tunnel stream registry: the demux routes events to stream pumps
+/// through these senders. Dropping the registry closes every stream
+/// channel.
+pub type StreamRegistry = Mutex<HashMap<StreamId, StreamSender>>;
+
+/// Routes one demux event to a stream pump without parking the demux. A
+/// consumer whose backlog exceeds [`STREAM_QUEUE_MAX`] is aborted: its
+/// registry entry is dropped and the peer gets CLOSE. Unknown or dead
+/// streams get CLOSE bounced too, so the peer's registry cannot leak
+/// after a close race.
+pub fn route_stream(
+    registry: &StreamRegistry,
+    stream: StreamId,
+    ev: StreamEvent,
+    out: &mpsc::Sender<OutFrame>,
+) {
+    let tx = registry.lock().unwrap().get(&stream).cloned();
+    let Some(tx) = tx else {
+        let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
+        return;
+    };
+    match tx.try_push(ev) {
+        Ok(()) => {},
+        Err(PushError::Full) => {
+            tx.abort();
+            registry.lock().unwrap().remove(&stream);
+            let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
+            debug!("stream {stream} stalled, closed");
+        },
+        Err(PushError::Closed) => {
+            registry.lock().unwrap().remove(&stream);
+            let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
+        },
+    }
 }
 
 /// Per-frame wire encoding of a mux tunnel carrier.
@@ -137,25 +309,25 @@ pub async fn run_writer<W: AsyncWrite + Unpin>(
     mut wire: TxWire,
     mut sock: W,
     mut rx: mpsc::Receiver<OutFrame>,
+    pool: BufferPool,
 ) {
     let mut out = Vec::new();
     'outer: while let Some(first) = rx.recv().await {
         out.clear();
-        if wire
-            .encode(&mut out, first.header.as_slice(), &first.payload)
-            .is_err()
-        {
+        let OutFrame { header, payload } = first;
+        let encoded = wire.encode(&mut out, header.as_slice(), &payload);
+        pool.put(payload);
+        if encoded.is_err() {
             break;
         }
         // Coalesce a backlog into one write; try_recv never awaits, so
         // the first frame's latency is untouched.
         for _ in 1..WRITE_BATCH {
             match rx.try_recv() {
-                Ok(frame) => {
-                    if wire
-                        .encode(&mut out, frame.header.as_slice(), &frame.payload)
-                        .is_err()
-                    {
+                Ok(OutFrame { header, payload }) => {
+                    let encoded = wire.encode(&mut out, header.as_slice(), &payload);
+                    pool.put(payload);
+                    if encoded.is_err() {
                         break 'outer;
                     }
                 },
@@ -201,78 +373,97 @@ fn peek_prefix(buf: &[u8]) -> Result<Option<(usize, usize)>, Error> {
     }
 }
 
+/// One decoded inbound mux frame: header parsed, payload owned.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MuxFrame {
+    /// Frame kind.
+    pub kind: FrameKind,
+    /// Stream id.
+    pub stream: StreamId,
+    /// Payload bytes copied out of the tunnel read buffer.
+    pub payload: Vec<u8>,
+}
+
+/// Error from [`FrameReader::next`]: carrier/codec failure or a malformed
+/// mux frame header.
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    /// Carrier read or session/framing decode failure.
+    #[error(transparent)]
+    Wire(#[from] Error),
+    /// Malformed mux frame header.
+    #[error(transparent)]
+    Mux(#[from] MuxError),
+}
+
+impl FrameError {
+    /// Whether this is routine transport teardown rather than a protocol
+    /// fault (log level selection).
+    #[must_use]
+    pub fn is_routine(&self) -> bool {
+        match self {
+            Self::Wire(e) => crate::pump::is_routine_core(e),
+            Self::Mux(_) => false,
+        }
+    }
+}
+
 /// Incremental frame reader over an async byte stream: owns the rx codec
-/// (session framing) or the prefix parser and the reassembly buffer.
+/// (session framing) or the prefix parser, the reassembly buffer and its
+/// read cursor.
 pub struct FrameReader<R> {
     wire: RxWire,
     sock: R,
     buf: Vec<u8>,
+    /// Consumed prefix of `buf`; frames decode from `buf[start..]` so no
+    /// per-frame drain memmove is needed.
+    start: usize,
+    pool: BufferPool,
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
     /// Wraps a session rx half and a carrier read half (nextppp framing).
     #[must_use]
-    pub fn new(session: SessionRx, sock: R) -> Self {
+    pub fn new(session: SessionRx, sock: R, pool: BufferPool) -> Self {
         Self {
             wire: RxWire::Session(Box::new(session)),
             sock,
             buf: Vec::new(),
+            start: 0,
+            pool,
         }
     }
 
     /// Length-prefix framing over an already decrypted carrier (bonded
     /// tunnels).
     #[must_use]
-    pub fn prefix(sock: R) -> Self {
+    pub fn prefix(sock: R, pool: BufferPool) -> Self {
         Self {
             wire: RxWire::Prefix,
             sock,
             buf: Vec::new(),
+            start: 0,
+            pool,
         }
     }
 
-    /// Reads the next complete mux message. `Ok(None)` is a clean tunnel
-    /// EOF; `Err` is a transport failure or a protocol violation — either
-    /// way the tunnel is dead.
+    /// Reads the next complete mux frame. `Ok(None)` is a clean tunnel EOF;
+    /// `Err` is a transport failure or a protocol violation — either way the
+    /// tunnel is dead.
     ///
     /// # Errors
     ///
-    /// Transport I/O failure or frame decode (desync/tampering) failure.
+    /// Transport I/O failure, frame decode (desync/tampering) failure or a
+    /// malformed mux frame header.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub async fn next(&mut self) -> Result<Option<Vec<u8>>, Error> {
+    pub async fn next(&mut self) -> Result<Option<MuxFrame>, FrameError> {
         loop {
-            match self.wire {
-                RxWire::Session(ref mut session) => {
-                    // The block ends the borrow: poll_frame borrows both
-                    // the session and the buffer.
-                    let decoded = {
-                        match session.poll_frame(&mut self.buf) {
-                            Ok(Some(msg)) => {
-                                let frame = msg.to_vec();
-                                let used = session.take_consumed();
-                                self.buf.drain(..used);
-                                Some(frame)
-                            },
-                            Ok(None) => None,
-                            Err(e) => return Err(e),
-                        }
-                    };
-                    if let Some(frame) = decoded {
-                        return Ok(Some(frame));
-                    }
-                },
-                RxWire::Prefix => {
-                    if let Some((total, vlen)) = peek_prefix(&self.buf)?
-                        && self.buf.len() >= vlen + total
-                    {
-                        let frame = self.buf[vlen..vlen + total].to_vec();
-                        self.buf.drain(..vlen + total);
-                        return Ok(Some(frame));
-                    }
-                },
+            if let Some(frame) = self.decode()? {
+                return Ok(Some(frame));
             }
+            self.compact();
             if self.buf.len() > BUF_CAP {
-                return Err(Error::InvalidFrame);
+                return Err(FrameError::Wire(Error::InvalidFrame));
             }
             self.buf.reserve(READ_CHUNK);
             let n = self.sock.read_buf(&mut self.buf).await.map_err(Error::Io)?;
@@ -280,6 +471,68 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 return Ok(None);
             }
         }
+    }
+
+    /// Attempts to decode one complete frame at the read cursor.
+    fn decode(&mut self) -> Result<Option<MuxFrame>, FrameError> {
+        let Self {
+            wire,
+            buf,
+            start,
+            pool,
+            ..
+        } = self;
+        let (kind, stream, payload) = match wire {
+            RxWire::Session(session) => {
+                let Some(msg) = session.poll_frame_at(buf, *start)? else {
+                    return Ok(None);
+                };
+                let (kind, stream, payload) = parse_frame(msg)?;
+                let owned = match kind {
+                    FrameKind::Data => pool.copy(payload),
+                    _ => payload.to_vec(),
+                };
+                *start += session.take_consumed();
+                (kind, stream, owned)
+            },
+            RxWire::Prefix => {
+                let buf_slice = &buf[*start..];
+                let Some((total, vlen)) = peek_prefix(buf_slice)? else {
+                    return Ok(None);
+                };
+                if buf_slice.len() < vlen + total {
+                    return Ok(None);
+                }
+                let msg = &buf[*start + vlen..*start + vlen + total];
+                let (kind, stream, payload) = parse_frame(msg)?;
+                let owned = match kind {
+                    FrameKind::Data => pool.copy(payload),
+                    _ => payload.to_vec(),
+                };
+                *start += vlen + total;
+                (kind, stream, owned)
+            },
+        };
+        Ok(Some(MuxFrame {
+            kind,
+            stream,
+            payload,
+        }))
+    }
+
+    /// Drops the consumed prefix before a read: one memmove per `read(2)`
+    /// instead of one per frame.
+    fn compact(&mut self) {
+        if self.start == 0 {
+            return;
+        }
+        if self.start == self.buf.len() {
+            self.buf.clear();
+        } else {
+            self.buf.copy_within(self.start.., 0);
+            self.buf.truncate(self.buf.len() - self.start);
+        }
+        self.start = 0;
     }
 }
 
@@ -391,27 +644,33 @@ async fn pump_up(
     stream: StreamId,
     out: mpsc::Sender<OutFrame>,
     bytes: Arc<AtomicU64>,
+    pool: BufferPool,
 ) -> DirEnd {
-    let mut buf = vec![0u8; STREAM_CHUNK];
     loop {
-        match rd.read(&mut buf).await {
+        // `read_buf` appends into the pooled allocation's spare capacity:
+        // no zero-fill and no per-chunk copy before the frame is queued.
+        let mut buf = pool.take(STREAM_CHUNK);
+        let read = (&mut rd).take(STREAM_CHUNK as u64).read_buf(&mut buf).await;
+        match read {
             Ok(0) => {
+                pool.put(buf);
                 return match out.send(OutFrame::bare(FrameKind::Eof, stream)).await {
                     Ok(()) => DirEnd::Eof,
                     Err(_) => DirEnd::Closed("tunnel closed"),
                 };
             },
             Ok(n) => {
+                bytes.fetch_add(n as u64, Ordering::Relaxed);
                 if out
-                    .send(OutFrame::new(FrameKind::Data, stream, buf[..n].to_vec()))
+                    .send(OutFrame::new(FrameKind::Data, stream, buf))
                     .await
                     .is_err()
                 {
                     return DirEnd::Closed("tunnel closed");
                 }
-                bytes.fetch_add(n as u64, Ordering::Relaxed);
             },
             Err(e) => {
+                pool.put(buf);
                 let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
                 return classify_io_end(&e);
             },
@@ -424,9 +683,10 @@ async fn pump_up(
 async fn pump_down(
     mut wr: tokio::net::tcp::OwnedWriteHalf,
     stream: StreamId,
-    mut events: mpsc::Receiver<StreamEvent>,
+    mut events: StreamEvents,
     out: mpsc::Sender<OutFrame>,
     bytes: Arc<AtomicU64>,
+    pool: BufferPool,
 ) -> DirEnd {
     loop {
         match events.recv().await {
@@ -434,11 +694,15 @@ async fn pump_down(
             // close it already logged.
             None => return DirEnd::Closed("tunnel closed"),
             Some(StreamEvent::Data(data)) => {
-                if let Err(e) = wr.write_all(&data).await {
+                let written = wr.write_all(&data).await;
+                if written.is_ok() {
+                    bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                }
+                pool.put(data);
+                if let Err(e) = written {
                     let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
                     return classify_io_end(&e);
                 }
-                bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
             },
             Some(StreamEvent::Eof) => {
                 let _ = wr.shutdown().await;
@@ -473,14 +737,28 @@ fn join_dir(r: Result<DirEnd, tokio::task::JoinError>) -> DirEnd {
 pub async fn pump_stream(
     local: TcpStream,
     stream: StreamId,
-    events: mpsc::Receiver<StreamEvent>,
+    events: StreamEvents,
     out: mpsc::Sender<OutFrame>,
+    pool: BufferPool,
 ) -> PumpOutcome {
     let (rd, wr) = local.into_split();
     let up_bytes = Arc::new(AtomicU64::new(0));
     let down_bytes = Arc::new(AtomicU64::new(0));
-    let mut up = tokio::spawn(pump_up(rd, stream, out.clone(), Arc::clone(&up_bytes)));
-    let mut down = tokio::spawn(pump_down(wr, stream, events, out, Arc::clone(&down_bytes)));
+    let mut up = tokio::spawn(pump_up(
+        rd,
+        stream,
+        out.clone(),
+        Arc::clone(&up_bytes),
+        pool.clone(),
+    ));
+    let mut down = tokio::spawn(pump_down(
+        wr,
+        stream,
+        events,
+        out,
+        Arc::clone(&down_bytes),
+        pool,
+    ));
     let (up_end, down_end) = tokio::select! {
         r = &mut up => {
             let up_end = join_dir(r);
@@ -532,5 +810,63 @@ pub fn log_stream_close(subject: &str, target: &str, o: &PumpOutcome, started: s
         warn!("{subject} {target} aborted: {summary}, fault: {fault}");
     } else {
         info!("{subject} {target} closed: {summary}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_pool_recycles_capacity() {
+        let pool = BufferPool::default();
+        let mut buf = pool.take(1024);
+        buf.extend_from_slice(&[7u8; 512]);
+        let ptr = buf.as_ptr();
+        pool.put(buf);
+
+        let reused = pool.take(512);
+        assert_eq!(reused.as_ptr(), ptr);
+        assert_eq!(reused.len(), 0);
+        assert!(reused.capacity() >= 1024);
+
+        // Buffers above the frame ceiling are dropped, not retained.
+        pool.put(Vec::with_capacity(PPP_BUFFER_SIZE + 1));
+        let fresh = pool.take(512);
+        assert_ne!(fresh.as_ptr(), ptr);
+    }
+
+    #[tokio::test]
+    async fn route_stream_aborts_only_the_stalled_stream() {
+        let registry = StreamRegistry::default();
+        let (stalled_tx, mut stalled_rx) = stream_channel();
+        let (live_tx, mut live_rx) = stream_channel();
+        registry.lock().unwrap().insert(1, stalled_tx);
+        registry.lock().unwrap().insert(2, live_tx);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+
+        // Fill stream 1 to its byte budget, then one more frame aborts it
+        // without parking the demux or touching stream 2.
+        route_stream(
+            &registry,
+            1,
+            StreamEvent::Data(vec![1; STREAM_QUEUE_MAX]),
+            &out_tx,
+        );
+        assert!(out_rx.try_recv().is_err(), "first frame is accepted");
+        route_stream(&registry, 1, StreamEvent::Data(vec![2]), &out_tx);
+
+        assert!(registry.lock().unwrap().get(&1).is_none());
+        let close = out_rx.try_recv().expect("stalled stream CLOSE");
+        assert_eq!(
+            close.header.as_slice(),
+            FrameHeader::new(FrameKind::Close, 1).as_slice()
+        );
+        // The aborted consumer discards its queued backlog.
+        assert!(stalled_rx.recv().await.is_none());
+
+        route_stream(&registry, 2, StreamEvent::Eof, &out_tx);
+        assert!(matches!(live_rx.recv().await, Some(StreamEvent::Eof)));
+        assert!(out_rx.try_recv().is_err(), "no CLOSE for the live stream");
     }
 }
