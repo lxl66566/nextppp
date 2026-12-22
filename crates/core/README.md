@@ -57,10 +57,15 @@
 | `protocol_key` | `"nextppp"` | 协议密码口令，**部署必须修改** |
 | `transport` | `Aes256Ctr` | 负载保护密码 |
 | `transport_key` | `"nextppp"` | 传输密码口令，**部署必须修改** |
-| `masked` | true | 负载 masked-XOR 开关（数据面；握手前强制开启） |
+| `masked` | false | 旧版负载 masked-XOR 开关（数据面默认关闭；握手前强制开启） |
 | `plaintext` | false | 握手后是否保留 base94 可打印外壳（~1.64x 线上字节膨胀的 DPI 伪装）；`false` 则切换紧凑 3 字节二进制帧头 |
-| `delta_encode` | true | 负载 delta 编码开关 |
-| `shuffle_data` | true | 负载 shuffle 开关 |
+| `delta_encode` | false | 旧版负载 delta 编码开关（数据面默认关闭；握手前强制开启） |
+| `shuffle_data` | false | 旧版负载 shuffle 开关（数据面默认关闭；握手前强制开启） |
+
+`masked`/`delta_encode`/`shuffle_data` 是 openppp2 的负载变换开关，**数据面默认全部关闭**（`PayloadFlags::NONE`）：
+`transport` 密码（默认 `aes-256-ctr`，或 `chacha20-ietf`）的输出已是均匀随机流，三者不改变统计特征也不增加密码学强度；
+且它们都是逐字节/随机访问的串行依赖链，无法向量化，开启后单核数据面吞吐下降一半以上。
+开关保留用于兼容旧版配置或对照实验（两端必须一致，canary 会校验）；握手前（`!handshaked`）始终强制全开（§6.3.3）。
 
 ## 4. 密码学原语（`crypto/ssea.rs`）
 
@@ -104,7 +109,7 @@ unshuffle(data, key):   # 逆操作：反向执行同一交换序列
         swap(data[i], data[j])
 ```
 
-- 不是密码学置换，但足以对抗朴素 DPI 模式匹配，代价可忽略。
+- 不是密码学置换；数据面默认关闭（§3），仅在握手前或显式开启时使用。
 - `len <= 2` 时退化为恒等置换（与原版一致，属设计行为）。
 
 ### 4.3 delta 编解码（`ssea.rs:77-103`）
@@ -435,6 +440,10 @@ payload_deobfuscate(data, flags, header_kf, kf):    # 逆序逆操作
 
 **safest 模式**：握手前（`!handshaked`）强制全部三个变换开启，忽略配置开关
 （`PayloadFlags::SAFEST`，`binary.rs:54-58`；`transmission.rs:207-217`）。
+
+**默认数据面**：`ObfuscationKey::default()` 中三个开关均为 `false`，握手后的负载只经过 `transport` 密码，
+`payload_obfuscate` 整体跳过。CTR/ChaCha20 密文已是均匀随机流，XOR/shuffle/delta 对其无 DPI 或密码学收益，
+仅保留为旧版伪装开关（握手前仍强制启用）。
 
 ### 6.4 帧大小限制
 

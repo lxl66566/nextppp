@@ -33,16 +33,20 @@ pub struct ObfuscationKey {
     pub transport: Method,
     /// Password for the transport cipher. **Must be changed per deployment.**
     pub transport_key: String,
-    /// Payload masked-XOR switch (data plane only; always on pre-handshake).
+    /// Legacy masked-XOR payload switch (data plane only; always on
+    /// pre-handshake). Off by default: CTR ciphertext is already uniform, so
+    /// the transform only burns CPU.
     pub masked: bool,
     /// Keep the printable base94 shell after the handshake. `true` maximizes
     /// DPI resistance (all traffic stays printable ASCII) at ~1.64x wire-byte
     /// inflation; `false` (the default) switches to the compact 3-byte binary
     /// header after handshaking, matching TLS/SSH's random-byte profile.
     pub plaintext: bool,
-    /// Payload delta-encoding switch.
+    /// Legacy payload delta-encoding switch (data plane only; always on
+    /// pre-handshake). Off by default.
     pub delta_encode: bool,
-    /// Payload shuffle switch.
+    /// Legacy payload shuffle switch (data plane only; always on
+    /// pre-handshake). Off by default.
     pub shuffle_data: bool,
 }
 
@@ -63,13 +67,17 @@ impl Default for ObfuscationKey {
             // pick chacha20-ietf on hardware without it.
             transport: Method::Aes256Ctr,
             transport_key: String::from("nextppp"),
-            masked: true,
+            // Data-plane payload transforms are off: the transport cipher
+            // already emits uniform random bytes and these serial chains
+            // dominate single-core throughput. Pre-handshake traffic still
+            // forces all three on (`PayloadFlags::SAFEST`).
+            masked: false,
             // Binary framing after the handshake: no ~1.64x base94 wire
             // inflation on the data plane. Opt into `plaintext` only when
             // printable-ASCII camouflage outweighs throughput.
             plaintext: false,
-            delta_encode: true,
-            shuffle_data: true,
+            delta_encode: false,
+            shuffle_data: false,
         }
     }
 }

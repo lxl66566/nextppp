@@ -926,6 +926,17 @@ mod tests {
         StdRng::try_from_rng(&mut rand::rngs::SysRng).expect("failed to seed StdRng")
     }
 
+    // Default config disables the legacy payload transforms on the data
+    // plane; pre-handshake traffic still forces all three on.
+    #[test]
+    fn default_data_plane_skips_legacy_transforms() {
+        let key = ObfuscationKey::default();
+        let data = effective_flags(&key, true);
+        assert!(!data.masked && !data.shuffle && !data.delta);
+        let pre = effective_flags(&key, false);
+        assert!(pre.masked && pre.shuffle && pre.delta);
+    }
+
     // Pre-handshake traffic always uses base94 and sizes the scratch
     // buffers; binary mode must release them at handshake completion while
     // plaintext mode keeps them (they stay on the hot path there).

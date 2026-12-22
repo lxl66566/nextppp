@@ -114,7 +114,7 @@ fn start_server(cpu: usize) -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     let cfg = ServerConfig {
         listen: addr.to_string(),
-        bond: None,
+        bond_enabled: true,
         password: None,
         connect_timeout: 5,
         handshake_timeout: 10,
@@ -128,7 +128,7 @@ fn start_server(cpu: usize) -> SocketAddr {
         .name(format!("throughput-server@{cpu}"))
         .spawn(move || {
             pin_thread(cpu);
-            nextppp_server::serve(listener, None, rt).unwrap();
+            nextppp_server::serve(listener, rt).unwrap();
         })
         .unwrap();
     addr
@@ -145,7 +145,6 @@ fn start_client(cpu: usize, server: SocketAddr) -> SocketAddr {
         max_connections: None,
         server: ServerSection {
             address: server.to_string(),
-            bond_address: None,
             connect_timeout: 5,
             connect_retries: 0,
             // One stream in flight; a single tunnel keeps the measurement

@@ -50,6 +50,7 @@ nextppp client -c nextppp-client.jsonc
   需要分层密钥时才在 `obfuscation` 里覆写 `protocol_key` / `transport_key`
   （共用一个口令是安全的，核心 KDF 对两层做了域分离，见协议文档 §5.2.1）。
 - 两端 `obfuscation` 段必须一致（含密码）；除密码外所有字段参与握手校验，不一致会显式报错。
+- `obfuscation` 中的 `masked` / `delta_encode` / `shuffle_data` 是旧版 openppp2 的负载变换，数据面默认关闭（握手前仍强制开启）：`transport` 密文已是均匀随机流，打开只增加单核 CPU 开销。
 - `password` 部署时必须修改（仍为内置占位符时启动会告警）。
 - 配置文件为 jsonc，支持注释与尾逗号。
 
@@ -83,13 +84,16 @@ nextppp client -c nextppp-client.jsonc
 
 集成测试 `crates/client/tests/throughput.rs` 走完整链路（socks5 入站 -> client ->
 mux 隧道 -> server -> 本地 echo），测单向字节速率。AMD 7945HX 上 server 与 client
-均限单核、默认配置（binary 帧 + aes-256-ctr）下 6 轮 256 MiB 传输：
+均限单核、默认配置（binary 帧 + aes-256-ctr + 数据面负载变换关闭）下 6 轮 256 MiB 传输：
 
 ```sh
 cargo test -p nextppp-client --release --test throughput -- --ignored --nocapture
-# throughput: 268435456 bytes (256 MiB) in 1.45-1.55s = 165.22-177.18 MiB/s
-# （中位数 ≈171.6 MiB/s，server cpu 0, client cpu 1）
+# throughput: 268435456 bytes (256 MiB) in 0.52-0.55s = 464.90-496.67 MiB/s
+# （中位数 ≈484.9 MiB/s，server cpu 0, client cpu 1）
 ```
+
+同一主机打开旧版负载变换（`masked` + `delta_encode` + `shuffle_data`，5 轮 128 MiB）时中位数约 221 MiB/s，
+关闭后吞吐提升约 2.2 倍。
 
 ## 文档
 

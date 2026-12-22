@@ -74,13 +74,16 @@ pub struct ObfuscationConfig {
     /// Transport cipher password. Falls back to the shared `password`,
     /// then the built-in placeholder.
     pub transport_key: Option<String>,
-    /// Payload masked-XOR switch.
+    /// Legacy masked-XOR payload switch (data plane only; always on
+    /// pre-handshake). Off by default.
     pub masked: bool,
     /// Keep the printable base94 shell after the handshake.
     pub plaintext: bool,
-    /// Payload delta-encoding switch.
+    /// Legacy payload delta-encoding switch (data plane only; always on
+    /// pre-handshake). Off by default.
     pub delta_encode: bool,
-    /// Payload shuffle switch.
+    /// Legacy payload shuffle switch (data plane only; always on
+    /// pre-handshake). Off by default.
     pub shuffle_data: bool,
 }
 
