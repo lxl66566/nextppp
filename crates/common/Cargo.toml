@@ -12,9 +12,9 @@ repository.workspace   = true
 license.workspace      = true
 
 [dependencies]
-aggligator     = { workspace = true }
+aggligator   = { workspace = true }
 anyhow       = { workspace = true }
-ctrlc = { workspace = true }
+ctrlc        = { workspace = true }
 hotpath      = { workspace = true, optional = true }
 json5        = { workspace = true }
 nextppp-core = { workspace = true }
