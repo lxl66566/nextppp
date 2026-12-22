@@ -26,6 +26,7 @@ use nextppp_common::{
     mux::{FrameHeader, FrameKind, parse_frame},
     proto::{STATUS_OK, STATUS_REFUSED},
     pump,
+    tunnel::IDLE_TIMEOUT,
 };
 use nextppp_core::{ObfuscationKey, SessionRx, SessionTx, Transmission};
 use nextppp_server::ServerRuntime;
@@ -194,6 +195,58 @@ fn start_blackhole() -> SocketAddr {
         }
     });
     addr
+}
+
+/// Copies `rd` to `wr` until EOF/error; while `freeze` is set neither
+/// side is read or written, leaving both sockets open (a blackholed path).
+/// Bytes read just before the freeze are dropped, not forwarded.
+fn copy_stream(mut rd: TcpStream, mut wr: TcpStream, freeze: Option<&AtomicBool>) {
+    let mut buf = [0u8; 8192];
+    loop {
+        if freeze.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        match rd.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if freeze.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    continue;
+                }
+                if wr.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            },
+        }
+    }
+}
+
+/// Relay between the client and `upstream`: connection #0 freezes both
+/// directions (without closing either socket) once `frozen` is set; later
+/// connections forward normally so a pool redial can recover.
+fn start_blackhole_relay(upstream: SocketAddr) -> (SocketAddr, Arc<AtomicBool>, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let frozen = Arc::new(AtomicBool::new(false));
+    let conns = Arc::new(AtomicUsize::new(0));
+    let flag = Arc::clone(&frozen);
+    let seen = Arc::clone(&conns);
+    thread::spawn(move || {
+        for (i, conn) in listener.incoming().enumerate() {
+            let conn = conn.unwrap();
+            seen.fetch_add(1, Ordering::Relaxed);
+            let up = TcpStream::connect(upstream).unwrap();
+            let freeze = (i == 0).then(|| Arc::clone(&flag));
+            let down_r = conn.try_clone().unwrap();
+            let up_w = up.try_clone().unwrap();
+            // upstream -> client
+            let f = freeze.clone();
+            thread::spawn(move || copy_stream(up, conn, f.as_deref()));
+            // client -> upstream
+            thread::spawn(move || copy_stream(down_r, up_w, freeze.as_deref()));
+        }
+    });
+    (addr, frozen, conns)
 }
 
 /// A stand-in server address whose connection #0 is forwarded to `first`
@@ -450,6 +503,12 @@ fn run_mux(
                     let _ = target.shutdown(Shutdown::Both);
                 }
             },
+            FrameKind::Ping => {
+                if writer.send(FrameKind::Pong, sid, &[]).is_err() {
+                    return;
+                }
+            },
+            FrameKind::Pong => {},
             FrameKind::Reply => return, // role violation
         }
     }
@@ -928,6 +987,47 @@ fn tunnel_death_fails_streams_and_pool_recovers() {
     wait_until("pool recovery", || handshakes.load(Ordering::Relaxed) >= 2);
     let rep = socks5_connect_rep(client, &Host::Ip("127.0.0.1".parse().unwrap()), echo.port());
     assert_eq!(rep, 0x00, "recovered pool must accept new streams");
+}
+
+/// Regression: dead-peer detection must not wait for the ~105 s kernel
+/// keepalive. With the path blackholed (relay stops forwarding without
+/// closing), the mux idle timeout must fail the in-flight stream in
+/// single-digit seconds and the pool must recover on a fresh dial.
+#[test]
+fn blackholed_tunnel_fails_streams_and_pool_recovers() {
+    let echo = start_echo();
+    let server = start_server();
+    let (relay, frozen, conns) = start_blackhole_relay(server);
+    let client = start_client_with(relay, 0, 1);
+
+    let mut s = socks5_connect(client, &Host::Ip("127.0.0.1".parse().unwrap()), echo.port());
+    echo_roundtrip(&mut s, b"before the blackhole");
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+
+    frozen.store(true, Ordering::Relaxed);
+    let started = Instant::now();
+    let mut buf = [0u8; 16];
+    let result = s.read(&mut buf);
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Ok(0) | Err(_)),
+        "blackholed tunnel must surface as a closed socks connection, got {result:?}"
+    );
+    assert!(
+        elapsed >= IDLE_TIMEOUT.saturating_sub(Duration::from_secs(1)),
+        "tunnel torn down before the idle timeout ({elapsed:?})"
+    );
+    assert!(
+        elapsed < IDLE_TIMEOUT + Duration::from_secs(3),
+        "heartbeat must tear the tunnel down within the idle timeout ({elapsed:?})"
+    );
+    drop(s);
+
+    // The maintainer dials a replacement; connection #1 is forwarded
+    // normally, so new connections work again.
+    wait_until("pool recovery", || conns.load(Ordering::Relaxed) >= 2);
+    let mut s = socks5_connect(client, &Host::Ip("127.0.0.1".parse().unwrap()), echo.port());
+    echo_roundtrip(&mut s, b"after the blackhole");
 }
 
 /// Regression: a local app that stops reading one stream fills its

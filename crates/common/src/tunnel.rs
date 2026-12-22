@@ -28,11 +28,15 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     sync::mpsc,
+    time::{Instant, timeout_at},
 };
 
 use crate::{
     fmt::{fmt_bytes, fmt_duration},
-    mux::{FrameHeader, FrameKind, MuxError, StreamId, decode_varint, encode_varint, parse_frame},
+    mux::{
+        CONTROL_STREAM, FrameHeader, FrameKind, MuxError, StreamId, decode_varint, encode_varint,
+        parse_frame,
+    },
     pump::routine_cause,
 };
 
@@ -54,6 +58,22 @@ pub const PREFIX_MAX_FRAME: usize = BASE94_MAX_FRAME;
 /// backlog (busy tunnels only; idle latency is unaffected because the
 /// first frame never waits for batching).
 const WRITE_BATCH: usize = 32;
+
+/// Outbound idle interval after which a tunnel writer emits a `PING`.
+///
+/// The heartbeat is a constant shared by every mux tunnel (client and
+/// server, plain and bonded carriers): both ends ship from one binary, so
+/// the pair only needs `PING_INTERVAL + PONG round trip < IDLE_TIMEOUT`.
+pub const PING_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Inbound silence after which a tunnel is declared dead.
+///
+/// The peer answers every `PING` with a `PONG` and pings its own idle
+/// outbound direction, so a live tunnel emits inbound frames at least
+/// every `PING_INTERVAL`. The 5 s slack absorbs a `PONG` round trip and
+/// scheduling jitter while staying in single-digit seconds (the kernel
+/// keepalive in `pump::keepalive` is the ~105 s TCP-level backstop).
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Shared payload buffer pool for one tunnel: recycles DATA frame
 /// allocations between the demux, the pumps and the writer.
@@ -304,6 +324,11 @@ impl TxWire {
 /// Returns when the channel closes (all senders dropped) or the carrier
 /// fails; the write half is shut down either way so the peer sees a clean
 /// end instead of a half-open tunnel.
+///
+/// After [`PING_INTERVAL`] without an outbound frame the writer emits a
+/// tunnel `PING` itself (outbound traffic resets the idle timer, so busy
+/// tunnels never ping); the peer's `PONG` keeps this tunnel's inbound
+/// silence deadline armed.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub async fn run_writer<W: AsyncWrite + Unpin>(
     mut wire: TxWire,
@@ -312,7 +337,13 @@ pub async fn run_writer<W: AsyncWrite + Unpin>(
     pool: BufferPool,
 ) {
     let mut out = Vec::new();
-    'outer: while let Some(first) = rx.recv().await {
+    let mut ping_at = Instant::now() + PING_INTERVAL;
+    'outer: loop {
+        let first = match timeout_at(ping_at, rx.recv()).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(_) => OutFrame::bare(FrameKind::Ping, CONTROL_STREAM),
+        };
         out.clear();
         let OutFrame { header, payload } = first;
         let encoded = wire.encode(&mut out, header.as_slice(), &payload);
@@ -343,6 +374,7 @@ pub async fn run_writer<W: AsyncWrite + Unpin>(
         if sock.flush().await.is_err() {
             break;
         }
+        ping_at = Instant::now() + PING_INTERVAL;
     }
     let _ = sock.shutdown().await;
 }
@@ -394,6 +426,9 @@ pub enum FrameError {
     /// Malformed mux frame header.
     #[error(transparent)]
     Mux(#[from] MuxError),
+    /// No inbound bytes from the peer within [`IDLE_TIMEOUT`].
+    #[error("tunnel silent for {}s", IDLE_TIMEOUT.as_secs())]
+    IdleTimeout,
 }
 
 impl FrameError {
@@ -404,6 +439,7 @@ impl FrameError {
         match self {
             Self::Wire(e) => crate::pump::is_routine_core(e),
             Self::Mux(_) => false,
+            Self::IdleTimeout => true,
         }
     }
 }
@@ -419,6 +455,9 @@ pub struct FrameReader<R> {
     /// per-frame drain memmove is needed.
     start: usize,
     pool: BufferPool,
+    /// Last time inbound bytes arrived; [`IDLE_TIMEOUT`] of silence fails
+    /// the tunnel.
+    last_rx: Instant,
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
@@ -431,6 +470,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             buf: Vec::new(),
             start: 0,
             pool,
+            last_rx: Instant::now(),
         }
     }
 
@@ -444,17 +484,18 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             buf: Vec::new(),
             start: 0,
             pool,
+            last_rx: Instant::now(),
         }
     }
 
     /// Reads the next complete mux frame. `Ok(None)` is a clean tunnel EOF;
-    /// `Err` is a transport failure or a protocol violation — either way the
-    /// tunnel is dead.
+    /// `Err` is a transport failure, [`FrameError::IdleTimeout`] or a
+    /// protocol violation — either way the tunnel is dead.
     ///
     /// # Errors
     ///
-    /// Transport I/O failure, frame decode (desync/tampering) failure or a
-    /// malformed mux frame header.
+    /// Transport I/O failure, [`IDLE_TIMEOUT`] of inbound silence, frame
+    /// decode (desync/tampering) failure or a malformed mux frame header.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub async fn next(&mut self) -> Result<Option<MuxFrame>, FrameError> {
         loop {
@@ -466,9 +507,16 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 return Err(FrameError::Wire(Error::InvalidFrame));
             }
             self.buf.reserve(READ_CHUNK);
-            let n = self.sock.read_buf(&mut self.buf).await.map_err(Error::Io)?;
-            if n == 0 {
-                return Ok(None);
+            let deadline = self.last_rx + IDLE_TIMEOUT;
+            match timeout_at(deadline, self.sock.read_buf(&mut self.buf)).await {
+                Ok(Ok(0)) => return Ok(None),
+                Ok(Ok(_)) => {
+                    // Any inbound byte re-arms the deadline, so a slow
+                    // multi-chunk frame is not mistaken for a dead peer.
+                    self.last_rx = Instant::now();
+                },
+                Ok(Err(e)) => return Err(FrameError::Wire(Error::Io(e))),
+                Err(_) => return Err(FrameError::IdleTimeout),
             }
         }
     }

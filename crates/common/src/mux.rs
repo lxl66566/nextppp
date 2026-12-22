@@ -9,12 +9,20 @@
 //! DATA  both    payload = stream bytes (non-empty)
 //! EOF   both    half-close: forwards a TCP write-side shutdown
 //! CLOSE both    abortive teardown: forwards a TCP reset
+//! PING  both    tunnel keepalive request, stream id 0, empty payload
+//! PONG  both    tunnel keepalive reply, stream id 0, empty payload
 //! ```
 //!
 //! Only the client opens streams, so a single per-tunnel counter suffices
 //! for stream ids (no odd/even split). `EOF`/`CLOSE` exist because the
 //! nextppp framing itself has no in-band stream-level close: a tunnel-wide
 //! TCP FIN would kill every stream at once.
+//!
+//! Stream id [`CONTROL_STREAM`] (0) is reserved for the tunnel-level
+//! `PING`/`PONG` frames; real stream ids start at 1. Both ends ship from
+//! one binary, so there is no cross-version negotiation: a peer that
+//! cannot decode a frame kind tears the tunnel down (`MuxError`), which is
+//! the only safe response without a skippable length prefix.
 //!
 //! HEAD-OF-LINE NOTE: streams on one tunnel share its TCP congestion and
 //! loss fate; the client pool spreads streams over several tunnels to
@@ -27,6 +35,10 @@ pub type StreamId = u32;
 
 /// Maximum encoded size of a frame header: kind byte + 5 varint bytes.
 pub const HEADER_MAX: usize = 1 + 5;
+
+/// Stream id reserved for tunnel-level control frames (`PING`/`PONG`).
+/// Real streams are allocated from 1 upwards.
+pub const CONTROL_STREAM: StreamId = 0;
 
 /// Mux frame kind; the first byte of every frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +53,10 @@ pub enum FrameKind {
     Eof,
     /// Abortive teardown (both directions).
     Close,
+    /// Tunnel keepalive request (stream id [`CONTROL_STREAM`], no payload).
+    Ping,
+    /// Tunnel keepalive reply (stream id [`CONTROL_STREAM`], no payload).
+    Pong,
 }
 
 impl FrameKind {
@@ -48,6 +64,8 @@ impl FrameKind {
     const DATA: u8 = 0x02;
     const EOF: u8 = 0x03;
     const OPEN: u8 = 0x00;
+    const PING: u8 = 0x05;
+    const PONG: u8 = 0x06;
     const REPLY: u8 = 0x01;
 
     fn from_u8(v: u8) -> Option<Self> {
@@ -57,6 +75,8 @@ impl FrameKind {
             Self::DATA => Some(Self::Data),
             Self::EOF => Some(Self::Eof),
             Self::CLOSE => Some(Self::Close),
+            Self::PING => Some(Self::Ping),
+            Self::PONG => Some(Self::Pong),
             _ => None,
         }
     }
@@ -70,6 +90,8 @@ impl FrameKind {
             Self::Data => Self::DATA,
             Self::Eof => Self::EOF,
             Self::Close => Self::CLOSE,
+            Self::Ping => Self::PING,
+            Self::Pong => Self::PONG,
         }
     }
 }
@@ -226,12 +248,26 @@ mod tests {
             (FrameKind::Data, 128),
             (FrameKind::Eof, 70_000),
             (FrameKind::Close, u32::MAX),
+            (FrameKind::Ping, CONTROL_STREAM),
+            (FrameKind::Pong, CONTROL_STREAM),
+            (FrameKind::Ping, 9),
         ] {
             let hdr = FrameHeader::new(kind, stream);
             let mut msg = hdr.as_slice().to_vec();
             msg.extend_from_slice(b"payload");
             let (k, s, payload) = parse_frame(&msg).unwrap();
             assert_eq!((k, s, payload), (kind, stream, &b"payload"[..]));
+        }
+    }
+
+    #[test]
+    fn control_frames_roundtrip_with_reserved_stream() {
+        assert_eq!(CONTROL_STREAM, 0);
+        for kind in [FrameKind::Ping, FrameKind::Pong] {
+            let hdr = FrameHeader::new(kind, CONTROL_STREAM);
+            let msg = hdr.as_slice().to_vec();
+            assert_eq!(msg, vec![kind.as_u8(), 0x00]);
+            assert_eq!(parse_frame(&msg), Ok((kind, CONTROL_STREAM, &[][..])));
         }
     }
 

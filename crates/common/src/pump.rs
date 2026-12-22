@@ -85,13 +85,14 @@ pub fn nodelay(stream: &TcpStream) {
 /// Enables kernel dead-peer detection on long-lived proxied streams.
 ///
 /// The data plane runs with all socket timeouts cleared (a stall must
-/// surface as slow, never as a spurious error), so without keepalive a
-/// task parked in `read()` on a silently-dead peer (NAT timeout, power
-/// loss, blackholed path) would hang until process restart. After 60s
-/// idle the kernel probes every 15s; a dead peer errors the socket with
-/// ETIMEDOUT/RST, which [`routine_cause`] already classifies as a routine
-/// close — no log-path changes needed. Keepalive probes are empty ACKs
-/// and add no DPI fingerprint.
+/// surface as slow, never as a spurious error). This is the TCP-level
+/// backstop behind the mux heartbeat (`tunnel::PING_INTERVAL` /
+/// `tunnel::IDLE_TIMEOUT`, single-digit seconds) and covers carriers the
+/// mux reader is not driving directly. After 60s idle the kernel probes
+/// every 15s; a dead peer errors the socket with ETIMEDOUT/RST, which
+/// [`routine_cause`] already classifies as a routine close — no log-path
+/// changes needed. Keepalive probes are empty ACKs and add no DPI
+/// fingerprint.
 pub fn keepalive<S>(stream: &S)
 where
     for<'a> socket2::SockRef<'a>: From<&'a S>,

@@ -20,10 +20,11 @@
 //! disables pooling: one dedicated tunnel per CONNECT (full loss
 //! isolation, the pre-mux behavior).
 //!
-//! Lifecycle: `Tunnel::mark_dead` (reader task or a failed OPEN send)
-//! flips `alive`, fails every pending OPEN (dropping the oneshot senders)
-//! and every live stream (dropping the event senders), then wakes the
-//! maintainer to refill. All of it is idempotent via `AtomicBool::swap`.
+//! Lifecycle: `Tunnel::mark_dead` (reader task carrier failure, mux idle
+//! timeout or a failed OPEN send) flips `alive`, fails every pending OPEN
+//! (dropping the oneshot senders) and every live stream (dropping the
+//! event senders), then wakes the maintainer to refill. All of it is
+//! idempotent via `AtomicBool::swap`.
 
 use std::{
     any::Any,
@@ -42,7 +43,7 @@ use nextppp_common::{
     Endpoint,
     addr::ProxyAddr,
     fmt_duration,
-    mux::{FrameKind, REPLY_OK, StreamId},
+    mux::{CONTROL_STREAM, FrameKind, REPLY_OK, StreamId},
     pump,
     tunnel::{
         BufferPool, FrameReader, OutFrame, StreamEvent, StreamEvents, StreamRegistry, TxWire,
@@ -388,10 +389,16 @@ impl Tunnel {
     }
 
     fn alloc_stream(&self) -> StreamId {
-        // 0 is avoided so a varint-0 wire id always means "real stream".
-        self.next_stream
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1)
+        // Stream id 0 is reserved for tunnel control frames (PING/PONG).
+        loop {
+            let id = self
+                .next_stream
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            if id != CONTROL_STREAM {
+                return id;
+            }
+        }
     }
 
     /// Removes every trace of a stream and frees its load slot.
@@ -626,8 +633,9 @@ fn dial_once_inner(
     stream.set_write_timeout(Some(budget))?;
     let mut tx = Transmission::new(stream, Arc::clone(&rt.server_key));
     tx.handshake_client(role).context("nextppp handshake")?;
-    // Data plane: no timeouts (kernel keepalive, set by `tcp_connect`,
-    // covers dead-peer detection instead).
+    // Data plane: no socket timeouts; the mux heartbeat detects a dead
+    // peer in single-digit seconds, kernel keepalive (set by
+    // `tcp_connect`) is the TCP-level backstop.
     tx.io_mut().set_read_timeout(None)?;
     tx.io_mut().set_write_timeout(None)?;
     let sid = tx.session_id();
@@ -723,6 +731,17 @@ async fn run_reader<R: AsyncRead + Unpin>(
                             // Dropping the sender ends the stream's pump.
                             tunnel.registry.lock().unwrap().remove(&frame.stream);
                         },
+                        // Answer keepalive without parking the demux: a
+                        // full outbound channel already carries frames
+                        // toward the peer, so a dropped PONG loses nothing.
+                        FrameKind::Ping => {
+                            let _ = tunnel
+                                .out
+                                .try_send(OutFrame::bare(FrameKind::Pong, CONTROL_STREAM));
+                        },
+                        // The frame's arrival already re-armed the
+                        // reader's inbound deadline.
+                        FrameKind::Pong => {},
                         FrameKind::Open => {
                             warn!("{subject} server sent OPEN (role violation)");
                             break;

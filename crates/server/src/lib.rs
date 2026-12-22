@@ -31,7 +31,7 @@ use nextppp_common::{
     addr::ProxyAddr,
     config::{ObfuscationConfig, ServerConfig, SocketConfig},
     fmt::{fmt_bytes, fmt_duration},
-    mux::{FrameKind, REPLY_OK, REPLY_REFUSED, StreamId},
+    mux::{CONTROL_STREAM, FrameKind, REPLY_OK, REPLY_REFUSED, StreamId},
     pump, shutdown,
     tunnel::{
         self, BufferPool, FrameReader, OutFrame, StreamEvent, StreamEvents, StreamRegistry, TxWire,
@@ -425,8 +425,9 @@ fn handshake_sync(
 ) -> anyhow::Result<(Session, TcpStream, SessionRole)> {
     pump::apply_socket_options(&stream, &rt.socket).context("apply tunnel socket options")?;
     pump::nodelay(&stream);
-    // The tunnel stream is long-lived and the data plane clears all
-    // timeouts; keepalive is the only dead-peer detection it has.
+    // The stream is long-lived and the data plane clears all timeouts;
+    // keepalive is the kernel-level dead-peer backstop behind the mux
+    // heartbeat.
     pump::keepalive(&stream);
     stream.set_read_timeout(Some(rt.handshake_timeout))?;
     stream.set_write_timeout(Some(rt.handshake_timeout))?;
@@ -436,7 +437,8 @@ fn handshake_sync(
         let _guard = HandshakingGuard::new(handshaking);
         tx.handshake_server(sid, allow_bond)?
     };
-    // Data plane: no timeouts (kernel keepalive covers dead peers).
+    // Data plane: no socket timeouts; the mux heartbeat and kernel
+    // keepalive cover dead peers.
     tx.io_mut().set_read_timeout(None)?;
     tx.io_mut().set_write_timeout(None)?;
     let (session, io) = tx.into_session();
@@ -511,6 +513,16 @@ async fn run_demux<R: AsyncRead + Unpin>(
                         FrameKind::Close => {
                             registry.lock().unwrap().remove(&frame.stream);
                         },
+                        // Answer keepalive without parking the demux: a
+                        // full outbound channel already carries frames
+                        // toward the peer, so a dropped PONG loses nothing.
+                        FrameKind::Ping => {
+                            let _ = out_tx
+                                .try_send(OutFrame::bare(FrameKind::Pong, CONTROL_STREAM));
+                        },
+                        // The frame's arrival already re-armed the
+                        // reader's inbound deadline.
+                        FrameKind::Pong => {},
                         FrameKind::Reply => {
                             warn!("{subject} unexpected REPLY frame (client role violation)");
                             break;
@@ -541,8 +553,10 @@ async fn run_demux<R: AsyncRead + Unpin>(
         }
     }
     writer.abort();
-    // Dropping the registry closes every stream's event channel; the
-    // stream tasks break out of pump_stream and drop their targets.
+    // The stream tasks hold registry clones, so clearing the map here is
+    // what drops every stream's event sender: each pump wakes out of
+    // pump_stream and drops its target connection.
+    registry.lock().unwrap().clear();
 }
 
 /// Per-tunnel context shared by every stream task.
