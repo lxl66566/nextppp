@@ -1,12 +1,12 @@
 ---
 id: udp-carrier-transport
 description: Decide whether nextppp gets a UDP/QUIC-like carrier (stream retransmit, per-stream flow control, pacing, migration)
-status: open
+status: cancelled
 priority: 2
 type: decision
 tags: [decision, protocol]
 created_at: 2026-12-22T08:36:35.6754645Z
-updated_at: 2026-12-22T14:09:44.173875698Z
+updated_at: 2026-12-22T15:07:50.209176278Z
 ---
 ## Context
 
@@ -34,3 +34,6 @@ how much of the DPI resistance we are willing to trade.
 
 ## Triage vs v0.3.0-alpha.1 (needs owner)
 Default verdict: defer/cancel. Bond links partially address the single-TCP-flow loss ceiling; remaining gaps are per-tunnel HoL, no migration, no cross-tunnel stream recovery. A UDP carrier still needs its own reliable stream layer, datagram fragmentation, session mapping and an anti-fingerprint story. Depends on positioning decision and lossy benchmark.
+
+## Decision (owner)
+Cancelled: no UDP/QUIC carrier will be added. Positioning settled on the TCP-carrier daily driver (see agent-positioning-vs-hysteria); bond links cover aggregate throughput/link-loss resilience, flow control + heartbeat + failover cover the TCP path, and a UDP carrier would either duplicate QUIC/hysteria2 or trade away the custom DPI-resistant handshake.

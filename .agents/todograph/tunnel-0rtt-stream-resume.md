@@ -2,12 +2,12 @@
 id: tunnel-0rtt-stream-resume
 description: 0-RTT tunnel reconnect with a session ticket, plus resume of streams that were on a dead tunnel
 status: open
-priority: 1
+priority: 3
 type: task
 deps: [tunnel-app-heartbeat, mux-flow-control-fair-queue]
 tags: [feat, protocol]
 created_at: 2026-12-22T08:36:25.0109733Z
-updated_at: 2026-12-22T14:09:44.190340056Z
+updated_at: 2026-12-22T15:07:50.215827673Z
 ---
 ## Current state
 
@@ -27,3 +27,6 @@ to retry. Connection IP changes (Wi-Fi -> LTE) kill the 4-tuple outright.
 7a: socket-level full handshake is A2-split into send/confirm, but pool dials call the combined handshake_client, so the first OPEN cannot ride the flight. Extracted to tunnel-open-pipelining.
 7b: session ticket resumption only if benchmark shows handshake RTT/bytes material; must preserve printable/NOP camouflage and canary binding.
 7c: transparent stream resume needs mux seq/ack/credit, server target retention + replay buffer + grace timeout, stable stream ids; write a design note first and settle the product tradeoff (server resource retention vs fail-fast streams). Deferred.
+
+## Decision (owner)
+7b (session-ticket 0-RTT reconnect) and 7c (transparent stream resume across dead tunnels) are both deferred; 7a (pipelined OPEN on dedicated dials) is already done. Fast dead-peer detection, pool redial and bond link resilience cover the practical reconnect path for now.

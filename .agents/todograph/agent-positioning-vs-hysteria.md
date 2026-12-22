@@ -1,12 +1,13 @@
 ---
 id: agent-positioning-vs-hysteria
-description: "Decide and document nextppp positioning: daily driver or TCP fallback next to hysteria2"
-status: open
+description: Positioned as TCP-carrier daily driver (latency + bond lanes, UDP ASSOCIATE over mux, no UDP carrier)
+status: done
 priority: 2
 type: decision
 tags: [decision, docs]
 created_at: 2026-12-22T08:36:36.0215929Z
-updated_at: 2026-12-22T14:09:44.171021533Z
+updated_at: 2026-12-22T15:07:50.205948583Z
+done_at: 2026-12-22T15:07:50.205948583Z
 ---
 ## Context
 
@@ -26,3 +27,6 @@ Outcome feeds the README quick-start and the config defaults.
 
 ## Triage vs v0.3.0-alpha.1 (needs owner)
 v0.3 now ships a bandwidth path (bond.listen, aggligator) beside the latency inbound, endpoint failover/port ranges, optional socket/BBR tuning and legacy transforms off. Options are now: (1) documented TCP fallback next to hysteria2, (2) TCP-carrier daily driver (bond path + heartbeat + flow control + SOCKS5 UDP ASSOCIATE, no UDP carrier), (3) UDP-carrier daily driver (adds UDP carrier + transport disguise). README needs the chosen positioning section and sing-box failover recipe once decided.
+
+## Decision (owner)
+Chosen: option 2 — TCP-carrier daily driver, no UDP carrier. nextppp is positioned as the daily proxy on one TCP port: default listen inbound for interactive traffic, bond.listen for bulk bandwidth, SOCKS5 UDP ASSOCIATE relayed over mux datagrams, DPI-resistant TCP protocol. README adds a positioning section documenting the two lanes, UDP handling and the TCP-carrier loss/HoL tradeoff; users on UDP-friendly high-loss paths may still route selected traffic to hysteria2/TUIC via sing-box.

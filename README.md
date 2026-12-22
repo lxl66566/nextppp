@@ -4,6 +4,16 @@ Rust 写的代理隧道，bypass GFW。协议魔改自 [openppp2](https://github
 
 - 性能详见[端到端吞吐量](#端到端吞吐量)。
 
+## 定位
+
+nextppp 是以 TCP 为载体的应用层代理隧道，按日常主力工具设计，不内置 UDP/QUIC 载体：UDP 流量（QUIC/HTTP3、游戏、语音等）通过 SOCKS5 UDP ASSOCIATE 复用 TCP mux 隧道承载，客户端只暴露本地 SOCKS5 入站，分流交给 sing-box 等前端。
+
+- 延迟路径：默认 `listen` 入站，普通单连接隧道，适合网页、SSH、游戏等交互流量。
+- 带宽路径：可选的 `bond.listen` 入站，多条 nextppp 链路聚合，提升单流吞吐并容忍单链路断开，适合下载、视频、测速等大流量。
+- UDP 流量同样通过上述两个入站承载（UDP ASSOCIATE 经 mux datagram 帧转发，单报上限 32 KiB，不拆分）。
+
+TCP 载体的固有特性：同一隧道上的流共享底层 TCP 的丢包与队头阻塞，高丢包、大 RTT 线路上单流吞吐会低于基于 UDP/QUIC 的代理；bond 多链路可以提升带宽路径吞吐并容忍链路断开，但无法消除单条 TCP 的丢包代价。如果线路 UDP 畅通且丢包严重，可以在 sing-box 中把部分流量分流到 hysteria2/TUIC 等其他 outbound；nextppp 本身保持在 TCP 载体路线，不引入 UDP 载体。
+
 ## 安装
 
 以下任选其一：
