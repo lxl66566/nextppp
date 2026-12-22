@@ -32,6 +32,7 @@ use std::{
 use nextppp_client::ClientRuntime;
 use nextppp_common::config::{
     BondClientSection, ClientConfig, MuxSection, ObfuscationConfig, ServerConfig, ServerSection,
+    SocketConfig,
 };
 use nextppp_server::ServerRuntime;
 
@@ -108,6 +109,7 @@ fn start_bond_server() -> SocketAddr {
         max_connections: None,
         max_handshakes: None,
         max_streams_per_conn: None,
+        socket: SocketConfig::default(),
         obfuscation: ObfuscationConfig::default(),
     };
     let rt = ServerRuntime::from_config(&cfg).unwrap();
@@ -137,6 +139,7 @@ fn start_bond_client(server: SocketAddr, links: u32) -> (SocketAddr, SocketAddr)
         }),
         password: None,
         max_connections: None,
+        socket: SocketConfig::default(),
         server: ServerSection {
             address: server.to_string(),
             connect_timeout: 5,

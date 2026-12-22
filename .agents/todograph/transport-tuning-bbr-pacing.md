@@ -1,13 +1,14 @@
 ---
 id: transport-tuning-bbr-pacing
 description: Socket buffer tuning, pacing/fq and BBR guidance for the TCP carrier
-status: open
+status: done
 priority: 1
 type: task
 deps: [lossy-scenario-benchmark]
 tags: [perf, common]
 created_at: 2026-12-22T08:36:25.12683Z
-updated_at: 2026-12-22T08:36:25.12683Z
+updated_at: 2026-12-22T13:55:17.085521949Z
+done_at: 2026-12-22T13:55:17.085521949Z
 ---
 ## Current state
 
@@ -23,3 +24,9 @@ sets `TCP_DEFER_ACCEPT`.
 - evaluate write batching on the carrier socket (`WRITE_BATCH` exists; check whether it covers
   the downlink case)
 - quantify with `lossy-scenario-benchmark`
+
+## Done (v0.3.0-alpha.1)
+- Added top-level optional `socket` config (SocketConfig: send_buffer/recv_buffer as Option<NonZeroU32>, Linux congestion enum cubic/bbr) applied before connect/listen and on accepted tunnel sockets.
+- Defaults stay kernel autotuning / system congestion: fixed buffers disable Linux autotuning and BDP-derived defaults need the lossy matrix.
+- WRITE_BATCH already coalesces up to 32 frames via run_writer on both directions (including bond carriers); no downlink gap.
+- README documents Linux fq + BBR deployment setup; options covered by tests.

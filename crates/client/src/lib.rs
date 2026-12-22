@@ -25,7 +25,7 @@ use std::{
 use anyhow::Context;
 use nextppp_common::{
     addr::Host,
-    config::ClientConfig,
+    config::{ClientConfig, SocketConfig},
     pump::{accept_exhausted, accept_routine, log_accept_exhausted},
     shutdown,
 };
@@ -72,6 +72,8 @@ pub struct ClientRuntime {
     pub connect_retries: u32,
     /// Maximum concurrently active inbound connections (`None` = unlimited).
     pub max_connections: Option<u64>,
+    /// Tunnel socket tuning (`socket` section).
+    pub socket: SocketConfig,
     /// Mux pool size (`0` = dedicated tunnel per CONNECT).
     pub pool_size: u32,
     /// Streams a pool tunnel may carry before another is preferred.
@@ -97,6 +99,10 @@ impl ClientRuntime {
             .map_err(anyhow::Error::msg)
             .context("obfuscation config")?;
         nextppp_common::ObfuscationConfig::warn_placeholder(&key);
+        #[cfg(not(target_os = "linux"))]
+        if cfg.socket.congestion.is_some() {
+            warn!("socket.congestion is Linux-only; ignoring it");
+        }
         let (server_host, server_port) = parse_host_port(&cfg.server.address)
             .with_context(|| format!("invalid server address {:?}", cfg.server.address))?;
         let bond = cfg.bond.as_ref().map(|bond| BondParams {
@@ -112,6 +118,7 @@ impl ClientRuntime {
             connect_timeout: Duration::from_secs(cfg.server.connect_timeout),
             connect_retries: cfg.server.connect_retries,
             max_connections: cfg.max_connections,
+            socket: cfg.socket,
             pool_size: cfg.server.mux.effective_pool_size(),
             max_streams: cfg.server.mux.max_streams.max(1),
             bond,

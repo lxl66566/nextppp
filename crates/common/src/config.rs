@@ -4,7 +4,7 @@
 //! except the deployment secrets (`protocol_key`/`transport_key`), which
 //! every real deployment must change.
 
-use std::{fs, path::Path};
+use std::{fs, num::NonZeroU32, path::Path};
 
 use nextppp_core::{Method, ObfuscationKey};
 use serde::Deserialize;
@@ -183,6 +183,46 @@ impl ObfuscationConfig {
     }
 }
 
+/// TCP congestion-control algorithm selectable for Linux tunnel sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CongestionControl {
+    /// CUBIC (the usual Linux default).
+    Cubic,
+    /// BBR; needs the kernel module and works best with the `fq` qdisc
+    /// providing pacing.
+    Bbr,
+}
+
+impl CongestionControl {
+    /// Kernel name passed to `TCP_CONGESTION`.
+    #[must_use]
+    pub const fn kernel_name(self) -> &'static str {
+        match self {
+            Self::Cubic => "cubic",
+            Self::Bbr => "bbr",
+        }
+    }
+}
+
+/// Tunnel socket tuning (`socket` section), applied independently at each
+/// endpoint; these values are local and never enter the protocol canary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SocketConfig {
+    /// Explicit `SO_SNDBUF` in bytes; `null` keeps kernel autotuning.
+    /// Setting this disables the kernel's send-buffer autotuning.
+    pub send_buffer: Option<NonZeroU32>,
+    /// Explicit `SO_RCVBUF` in bytes; `null` keeps kernel autotuning.
+    /// Applied before connect/listen where possible so the TCP window scale
+    /// matches the requested size.
+    pub recv_buffer: Option<NonZeroU32>,
+    /// Congestion algorithm for Linux tunnel sockets; `null` keeps the
+    /// system default. Ignored on other platforms; an unavailable
+    /// algorithm fails connection setup.
+    pub congestion: Option<CongestionControl>,
+}
+
 /// Server configuration (`nextppp-server.jsonc`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,6 +266,9 @@ pub struct ServerConfig {
     /// with CLOSE. `null` disables the cap.
     #[serde(default = "default_max_streams_per_conn")]
     pub max_streams_per_conn: Option<u64>,
+    /// Tunnel socket tuning applied to accepted tunnel connections.
+    #[serde(default)]
+    pub socket: SocketConfig,
     /// Obfuscation parameters, shared with clients.
     #[serde(default)]
     pub obfuscation: ObfuscationConfig,
@@ -258,6 +301,9 @@ pub struct ClientConfig {
     /// are dropped. `null` (the default) means unlimited.
     #[serde(default)]
     pub max_connections: Option<u64>,
+    /// Tunnel socket tuning applied to outbound tunnel connections.
+    #[serde(default)]
+    pub socket: SocketConfig,
     /// Remote server section.
     pub server: ServerSection,
 }
@@ -534,6 +580,29 @@ mod tests {
             .unwrap();
         assert_eq!(key.protocol_key, "sekrit");
         assert_eq!(key.transport_key, "sekrit");
+    }
+
+    #[test]
+    fn socket_config_parses_and_defaults() {
+        let cfg: SocketConfig = json5::from_str("{}").unwrap();
+        assert_eq!(cfg, SocketConfig::default());
+        assert!(cfg.send_buffer.is_none() && cfg.recv_buffer.is_none());
+        assert!(cfg.congestion.is_none());
+
+        let cfg: SocketConfig = json5::from_str(
+            r#"{"send_buffer": 65536, "recv_buffer": 131072, "congestion": "bbr"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.send_buffer.unwrap().get(), 65_536);
+        assert_eq!(cfg.recv_buffer.unwrap().get(), 131_072);
+        assert_eq!(cfg.congestion, Some(CongestionControl::Bbr));
+
+        let cfg: SocketConfig = json5::from_str(r#"{"congestion": "cubic"}"#).unwrap();
+        assert_eq!(cfg.congestion, Some(CongestionControl::Cubic));
+
+        // Zero sizes and unknown algorithms are rejected at parse time.
+        assert!(json5::from_str::<SocketConfig>(r#"{"send_buffer": 0}"#).is_err());
+        assert!(json5::from_str::<SocketConfig>(r#"{"congestion": "reno"}"#).is_err());
     }
 
     #[test]

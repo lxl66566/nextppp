@@ -13,12 +13,35 @@ use std::{
     net::{SocketAddr, TcpStream},
 };
 
-use nextppp_common::listen::bind_listen;
+use nextppp_common::listen::{bind_listen, bind_listen_with};
 
 fn bind_loopback() -> (std::net::TcpListener, SocketAddr) {
     let listener = bind_listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = listener.local_addr().unwrap();
     (listener, addr)
+}
+
+/// A congestion algorithm this kernel provides, if any.
+fn available_congestion() -> Option<nextppp_common::config::CongestionControl> {
+    #[cfg(target_os = "linux")]
+    {
+        use nextppp_common::config::CongestionControl;
+        let available =
+            std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
+                .unwrap_or_default();
+        let names: Vec<&str> = available.split_whitespace().collect();
+        if names.contains(&"bbr") {
+            Some(CongestionControl::Bbr)
+        } else if names.contains(&"cubic") {
+            Some(CongestionControl::Cubic)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 #[test]
@@ -28,6 +51,26 @@ fn listener_serves_connections() {
     client.write_all(b"x").unwrap();
     let (accepted, _) = listener.accept().unwrap();
     drop(accepted);
+}
+
+/// Listener tuning lands before `listen(2)`: buffer sizes on the listener
+/// (inherited by accepted sockets) and, on Linux, the congestion algorithm.
+#[test]
+fn bind_listen_with_applies_socket_config() {
+    use std::num::NonZeroU32;
+
+    use nextppp_common::config::SocketConfig;
+
+    let request = 64 * 1024;
+    let cfg = SocketConfig {
+        send_buffer: Some(NonZeroU32::new(request).unwrap()),
+        recv_buffer: Some(NonZeroU32::new(request).unwrap()),
+        congestion: available_congestion(),
+    };
+    let listener = bind_listen_with("127.0.0.1:0".parse().unwrap(), &cfg).unwrap();
+    let sock = socket2::SockRef::from(&listener);
+    assert!(sock.send_buffer_size().unwrap() >= request as usize);
+    assert!(sock.recv_buffer_size().unwrap() >= request as usize);
 }
 
 /// `TCP_DEFER_ACCEPT` must be set with the documented 30s cap.

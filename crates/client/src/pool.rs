@@ -593,7 +593,7 @@ fn dial_once(
     // clamp bounds the whole dial phase.
     let budget = remaining.min(rt.connect_timeout);
     let started = Instant::now();
-    let stream = pump::tcp_connect(host, port, budget, &rt.dns)
+    let stream = pump::tcp_connect_tuned(host, port, budget, &rt.dns, &rt.socket)
         .with_context(|| format!("connect server {}:{}", host.to_display(), port))?;
     pump::nodelay(&stream);
     // Bound the whole handshake exchange by the per-attempt budget.

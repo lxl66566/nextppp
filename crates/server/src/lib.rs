@@ -30,7 +30,7 @@ use std::{
 use anyhow::Context;
 use nextppp_common::{
     addr::ProxyAddr,
-    config::{ObfuscationConfig, ServerConfig},
+    config::{ObfuscationConfig, ServerConfig, SocketConfig},
     fmt::{fmt_bytes, fmt_duration},
     mux::{FrameKind, REPLY_OK, REPLY_REFUSED, StreamId, parse_frame},
     pump, shutdown,
@@ -74,6 +74,8 @@ pub struct ServerRuntime {
     pub max_streams_per_conn: Option<u64>,
     /// Accept bond-link sessions declared in the handshake (`bond_enabled`).
     pub allow_bond: bool,
+    /// Tunnel socket tuning (`socket` section).
+    pub socket: SocketConfig,
     /// Target DNS cache: collapses per-stream `getaddrinfo` bursts into a
     /// single lookup per TTL window.
     pub dns: Arc<nextppp_common::dns::DnsCache>,
@@ -92,6 +94,10 @@ impl ServerRuntime {
             .map_err(anyhow::Error::msg)
             .context("obfuscation config")?;
         ObfuscationConfig::warn_placeholder(&key);
+        #[cfg(not(target_os = "linux"))]
+        if cfg.socket.congestion.is_some() {
+            warn!("socket.congestion is Linux-only; ignoring it");
+        }
         Ok(Self {
             key: Arc::new(key),
             connect_timeout: Duration::from_secs(cfg.connect_timeout),
@@ -100,6 +106,7 @@ impl ServerRuntime {
             max_handshakes: cfg.max_handshakes,
             max_streams_per_conn: cfg.max_streams_per_conn,
             allow_bond: cfg.bond_enabled,
+            socket: cfg.socket,
             dns: Arc::new(nextppp_common::dns::DnsCache::new()),
         })
     }
@@ -417,6 +424,7 @@ fn handshake_sync(
     handshaking: &AtomicU64,
     allow_bond: bool,
 ) -> anyhow::Result<(Session, TcpStream, SessionRole)> {
+    pump::apply_socket_options(&stream, &rt.socket).context("apply tunnel socket options")?;
     pump::nodelay(&stream);
     // The tunnel stream is long-lived and the data plane clears all
     // timeouts; keepalive is the only dead-peer detection it has.

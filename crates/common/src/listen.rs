@@ -9,12 +9,15 @@ use std::{
 
 use socket2::{Domain, Socket, Type};
 
+use crate::config::SocketConfig;
+
 /// Accept-queue depth. The std backlog of 128 overflows under SYN bursts
 /// (the kernel then drops SYNs or answers RST, surfacing as client-side
 /// connect failures); 4096 matches common reverse-proxy practice.
 const LISTEN_BACKLOG: i32 = 4096;
 
-/// Binds a TCP listener with a burst-sized backlog.
+/// Binds a TCP listener with a burst-sized backlog and kernel socket
+/// defaults.
 ///
 /// On Linux, `TCP_DEFER_ACCEPT` makes `accept()` return only once the peer
 /// has sent its first byte (or 30s elapse). This protocol is pure win from
@@ -26,6 +29,16 @@ const LISTEN_BACKLOG: i32 = 4096;
 ///
 /// Socket creation / bind / listen failure.
 pub fn bind_listen(addr: SocketAddr) -> io::Result<TcpListener> {
+    bind_listen_with(addr, &SocketConfig::default())
+}
+
+/// [`bind_listen`] with tunnel socket tuning applied before `listen(2)` so
+/// accepted connections inherit the configured buffer sizes.
+///
+/// # Errors
+///
+/// Socket creation, option or bind / listen failure.
+pub fn bind_listen_with(addr: SocketAddr, socket_cfg: &SocketConfig) -> io::Result<TcpListener> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
     // SO_REUSEADDR gives unix its TIME_WAIT rebind semantics for quick
     // restarts. On Windows the flag has no TIME_WAIT meaning and instead
@@ -37,6 +50,7 @@ pub fn bind_listen(addr: SocketAddr) -> io::Result<TcpListener> {
     socket.set_reuse_address(true)?;
     #[cfg(target_os = "linux")]
     set_defer_accept(&socket)?;
+    crate::pump::apply_socket_options(&socket, socket_cfg)?;
     socket.bind(&addr.into())?;
     socket.listen(LISTEN_BACKLOG)?;
     Ok(socket.into())

@@ -54,6 +54,27 @@ nextppp client -c nextppp-client.jsonc
 - `password` 部署时必须修改（仍为内置占位符时启动会告警）。
 - 配置文件为 jsonc，支持注释与尾逗号。
 
+## 部署与网络调优（Linux）
+
+服务端与客户端可在顶层 `socket` 段独立调优隧道 socket（本地参数，不参与握手 canary，两端无需一致）：
+
+- `send_buffer` / `recv_buffer`：显式 `SO_SNDBUF` / `SO_RCVBUF`（字节）。默认留空，沿用内核自动调优；固定大小会关闭内核自动调优，仅在确认高 BDP 链路上自动调优不足时设置，并确保不超过 `net.core.wmem_max` / `net.core.rmem_max`（内核会静默截断）。接收缓冲区在 connect/listen 之前设置，保证 TCP window scale 与之匹配。
+- `congestion`：Linux 专用拥塞控制算法，可选 `"cubic"` 或 `"bbr"`；留空沿用系统默认，其他平台忽略（启动时告警）。所选算法需内核可用，否则握手/建连会显式失败。
+
+BBR 需要内核支持并建议由 `fq` qdisc 提供 pacing，可在主机上启用：
+
+```sh
+# /etc/sysctl.d/99-nextppp.conf
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+# 应用并确认（tcp_available_congestion_control 应包含 bbr）
+sysctl --system
+sysctl net.ipv4.tcp_available_congestion_control net.ipv4.tcp_congestion_control net.core.default_qdisc
+```
+
+内核级 sysctl 对所有新连接生效；若只想让 nextppp 隧道使用指定算法，再配置 `socket.congestion`。
+高丢包链路下的实际收益需结合丢包场景基准验证。
+
 ## 多链路聚合（bond）
 
 服务端无需额外配置：`listen` 单端口同时服务两种会话角色（普通隧道与 bond

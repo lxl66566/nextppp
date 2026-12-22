@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nextppp_common::config::{ObfuscationConfig, ServerConfig};
+use nextppp_common::config::{ObfuscationConfig, ServerConfig, SocketConfig};
 use nextppp_server::ServerRuntime;
 
 fn start_server(max_handshakes: Option<u64>) -> SocketAddr {
@@ -24,6 +24,7 @@ fn start_server(max_handshakes: Option<u64>) -> SocketAddr {
         max_connections: None,
         max_handshakes,
         max_streams_per_conn: None,
+        socket: SocketConfig::default(),
         obfuscation: ObfuscationConfig::default(),
     };
     let rt = ServerRuntime::from_config(&cfg).unwrap();

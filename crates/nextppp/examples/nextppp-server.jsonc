@@ -29,6 +29,17 @@
   // with CLOSE. Bounds the memory one client can pin on this server.
   // "max_streams_per_conn": 1024,
 
+  // Tunnel socket tuning (optional; local to this endpoint, not part of
+  // the handshake canary). Buffer sizes are in bytes; leaving them unset
+  // keeps kernel autotuning, and a fixed size disables autotuning.
+  // `congestion` is Linux-only ("cubic" or "bbr"); BBR needs the kernel
+  // module and the `fq` qdisc for pacing (see README deployment notes).
+  // "socket": {
+  //     "send_buffer": 4194304,
+  //     "recv_buffer": 4194304,
+  //     "congestion": "bbr",
+  // },
+
   // Obfuscation parameters; every field except the passwords feeds the
   // handshake flag-canary, so they must match the client configuration.
   // Per-layer key overrides (seldom needed):

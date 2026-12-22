@@ -14,6 +14,7 @@ use std::{
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use nextppp_common::config::SocketConfig;
 
 const SERVER_EXAMPLE_CONFIG: &str = include_str!("../examples/nextppp-server.jsonc");
 
@@ -67,7 +68,7 @@ fn run_server(config: &Path, init: Option<PathBuf>) -> anyhow::Result<()> {
         return write_example(&path, SERVER_EXAMPLE_CONFIG);
     }
     let cfg = nextppp_common::ServerConfig::load(config)?;
-    let listener = bind_listen(&cfg.listen)?;
+    let listener = bind_listen(&cfg.listen, Some(&cfg.socket))?;
     let rt = nextppp_server::ServerRuntime::from_config(&cfg)?;
     nextppp_server::serve(listener, rt)
 }
@@ -77,23 +78,27 @@ fn run_client(config: &Path, init: Option<PathBuf>) -> anyhow::Result<()> {
         return write_example(&path, CLIENT_EXAMPLE_CONFIG);
     }
     let cfg = nextppp_common::ClientConfig::load(config)?;
-    let listener = bind_listen(&cfg.listen)?;
+    let listener = bind_listen(&cfg.listen, None)?;
     let bond_listener = match &cfg.bond {
-        Some(bond) => Some(bind_listen(&bond.listen)?),
+        Some(bond) => Some(bind_listen(&bond.listen, None)?),
         None => None,
     };
     let rt = Arc::new(nextppp_client::ClientRuntime::from_config(&cfg)?);
     nextppp_client::serve(listener, bond_listener, rt)
 }
 
-fn bind_listen(spec: &str) -> anyhow::Result<TcpListener> {
+fn bind_listen(spec: &str, socket: Option<&SocketConfig>) -> anyhow::Result<TcpListener> {
     let listen: SocketAddr = spec.parse().with_context(|| {
         format!(
             "invalid listen address {spec:?} (must be a literal ip:port, e.g. \"0.0.0.0:1080\"; \
              hostnames are not resolved)"
         )
     })?;
-    nextppp_common::listen::bind_listen(listen).with_context(|| format!("bind {listen}"))
+    let result = match socket {
+        Some(cfg) => nextppp_common::listen::bind_listen_with(listen, cfg),
+        None => nextppp_common::listen::bind_listen(listen),
+    };
+    result.with_context(|| format!("bind {listen}"))
 }
 
 fn write_example(path: &Path, example: &str) -> anyhow::Result<()> {

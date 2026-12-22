@@ -8,13 +8,17 @@
 use std::{
     io::{self, ErrorKind},
     net::{SocketAddr, TcpStream},
+    num::NonZeroU32,
     time::{Duration, Instant},
 };
 
 use nextppp_core::Error as CoreError;
 use spdlog::prelude::*;
 
-use crate::addr::Host;
+use crate::{
+    addr::Host,
+    config::{CongestionControl, SocketConfig},
+};
 
 /// The `ErrorKind`s of routine transport teardown, mapped to their short
 /// log causes. `None` means the error is a fault worth a warning.
@@ -107,6 +111,76 @@ where
     let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
 }
 
+/// Applies the configured tunnel socket tuning to any socket handle.
+///
+/// Buffer sizes must be set before connect/listen where possible: the TCP
+/// window scale is negotiated at handshake time.
+///
+/// # Errors
+///
+/// Socket option failure (buffer size above `i32::MAX`, or a congestion
+/// algorithm the kernel does not provide).
+pub fn apply_socket_options<S>(socket: &S, cfg: &SocketConfig) -> io::Result<()>
+where
+    for<'a> socket2::SockRef<'a>: From<&'a S>,
+{
+    apply_socket_config(&socket2::SockRef::from(socket), cfg)
+}
+
+fn apply_socket_config(socket: &socket2::Socket, cfg: &SocketConfig) -> io::Result<()> {
+    if let Some(size) = cfg.send_buffer {
+        socket.set_send_buffer_size(buffer_bytes(size)?)?;
+    }
+    if let Some(size) = cfg.recv_buffer {
+        socket.set_recv_buffer_size(buffer_bytes(size)?)?;
+    }
+    if let Some(cc) = cfg.congestion {
+        set_congestion(socket, cc)?;
+    }
+    Ok(())
+}
+
+fn buffer_bytes(size: NonZeroU32) -> io::Result<usize> {
+    if size.get() > i32::MAX as u32 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "socket buffer size exceeds i32::MAX",
+        ));
+    }
+    Ok(size.get() as usize)
+}
+
+#[cfg(target_os = "linux")]
+fn set_congestion(socket: &socket2::Socket, cc: CongestionControl) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    // Linux expects a NUL-terminated name within TCP_CA_NAME_MAX (16).
+    let name = cc.kernel_name().as_bytes();
+    let mut buf = [0u8; 16];
+    buf[..name.len()].copy_from_slice(name);
+    let optlen = libc::socklen_t::try_from(name.len() + 1).expect("name fits");
+    // SAFETY: `buf` outlives the call; setsockopt only reads it.
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            buf.as_ptr().cast::<libc::c_void>(),
+            optlen,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_congestion(_socket: &socket2::Socket, _cc: CongestionControl) -> io::Result<()> {
+    Ok(())
+}
+
 /// Whether an `accept(2)` failure signals descriptor/memory exhaustion.
 /// Once accept starts failing with EMFILE/ENFILE/ENOMEM it fails again
 /// immediately, so a loop without backoff would spin at 100% CPU (and
@@ -158,6 +232,23 @@ pub fn tcp_connect(
     timeout: Duration,
     dns: &crate::dns::DnsCache,
 ) -> io::Result<TcpStream> {
+    tcp_connect_tuned(host, port, timeout, dns, &SocketConfig::default())
+}
+
+/// [`Self::tcp_connect`] with tunnel socket tuning applied before connect:
+/// buffer sizes must precede the TCP handshake to affect the window scale.
+///
+/// # Errors
+///
+/// Socket option failure, DNS resolution failure/timeout, or every candidate
+/// address failing to connect before the deadline.
+pub fn tcp_connect_tuned(
+    host: &Host,
+    port: u16,
+    timeout: Duration,
+    dns: &crate::dns::DnsCache,
+    socket_cfg: &SocketConfig,
+) -> io::Result<TcpStream> {
     let deadline = Instant::now() + timeout;
     let addrs: Vec<SocketAddr> = match host {
         Host::Ip(ip) => vec![SocketAddr::new(*ip, port)],
@@ -176,8 +267,21 @@ pub fn tcp_connect(
                 "connect deadline exceeded",
             ));
         }
-        match TcpStream::connect_timeout(&addr, remaining) {
-            Ok(s) => {
+        let socket = match socket2::Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        ) {
+            Ok(socket) => socket,
+            Err(e) => {
+                last = e;
+                continue;
+            },
+        };
+        apply_socket_config(&socket, socket_cfg)?;
+        match socket.connect_timeout(&addr.into(), remaining) {
+            Ok(()) => {
+                let s = TcpStream::from(socket);
                 keepalive(&s);
                 return Ok(s);
             },

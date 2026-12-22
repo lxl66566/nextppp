@@ -21,6 +21,17 @@
   // obfuscation cipher keys when they are left unset.
   "password": "CHANGE_ME",
 
+  // Tunnel socket tuning (optional; local to this endpoint, not part of
+  // the handshake canary). Buffer sizes are in bytes; leaving them unset
+  // keeps kernel autotuning, and a fixed size disables autotuning.
+  // `congestion` is Linux-only ("cubic" or "bbr"); BBR needs the kernel
+  // module and the `fq` qdisc for pacing (see README deployment notes).
+  // "socket": {
+  //     "send_buffer": 4194304,
+  //     "recv_buffer": 4194304,
+  //     "congestion": "bbr",
+  // },
+
   // Remote nextppp server.
   "server": {
     "address": "your.server.example:6666",

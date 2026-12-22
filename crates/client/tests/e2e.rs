@@ -19,7 +19,8 @@ use nextppp_client::ClientRuntime;
 use nextppp_common::{
     addr::{Host, ProxyAddr},
     config::{
-        BondClientSection, ClientConfig, MuxSection, ObfuscationConfig, ServerConfig, ServerSection,
+        BondClientSection, ClientConfig, MuxSection, ObfuscationConfig, ServerConfig,
+        ServerSection, SocketConfig,
     },
     dns::DnsCache,
     mux::{FrameHeader, FrameKind, parse_frame},
@@ -74,6 +75,7 @@ fn start_server() -> SocketAddr {
         max_connections: None,
         max_handshakes: None,
         max_streams_per_conn: None,
+        socket: SocketConfig::default(),
         obfuscation: ObfuscationConfig::default(),
     };
     let rt = ServerRuntime::from_config(&cfg).unwrap();
@@ -107,6 +109,7 @@ fn start_client_full(
         bond: None,
         password: None,
         max_connections: None,
+        socket: SocketConfig::default(),
         server: ServerSection {
             address: server.to_string(),
             connect_timeout,
@@ -510,6 +513,7 @@ fn start_bond_server() -> SocketAddr {
         max_connections: None,
         max_handshakes: None,
         max_streams_per_conn: None,
+        socket: SocketConfig::default(),
         obfuscation: ObfuscationConfig::default(),
     };
     let rt = ServerRuntime::from_config(&cfg).unwrap();
@@ -535,6 +539,7 @@ fn start_bond_client(server: SocketAddr) -> (SocketAddr, SocketAddr) {
         }),
         password: None,
         max_connections: None,
+        socket: SocketConfig::default(),
         server: ServerSection {
             address: server.to_string(),
             connect_timeout: 5,
@@ -614,6 +619,7 @@ fn bond_links_refused_by_disabled_server() {
         max_connections: None,
         max_handshakes: None,
         max_streams_per_conn: None,
+        socket: SocketConfig::default(),
         obfuscation: ObfuscationConfig::default(),
     };
     let rt = ServerRuntime::from_config(&cfg).unwrap();
