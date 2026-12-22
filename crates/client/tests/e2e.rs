@@ -23,7 +23,7 @@ use nextppp_common::{
         ServerSection, SocketConfig,
     },
     dns::DnsCache,
-    mux::{FrameHeader, FrameKind, parse_frame},
+    mux::{FrameHeader, FrameKind, INITIAL_WINDOW, parse_frame},
     proto::{STATUS_OK, STATUS_REFUSED},
     pump,
     tunnel::IDLE_TIMEOUT,
@@ -78,24 +78,29 @@ fn spawn_echo(accepted: Option<Arc<AtomicBool>>) -> SocketAddr {
 }
 
 /// Target that writes continuously until the peer closes, setting the
-/// shared flag when a connection aborts.
-fn start_firehose() -> (SocketAddr, Arc<AtomicBool>) {
+/// shared flag when a connection aborts and counting bytes sent.
+fn start_firehose() -> (SocketAddr, Arc<AtomicBool>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let aborted = Arc::new(AtomicBool::new(false));
+    let sent = Arc::new(AtomicUsize::new(0));
     let flag = Arc::clone(&aborted);
+    let counter = Arc::clone(&sent);
     thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let flag = Arc::clone(&flag);
+            let counter = Arc::clone(&counter);
             thread::spawn(move || {
                 let mut conn = conn;
                 let chunk = vec![0x5a_u8; 64 * 1024];
-                while conn.write_all(&chunk).is_ok() {}
+                while conn.write_all(&chunk).is_ok() {
+                    counter.fetch_add(chunk.len(), Ordering::Relaxed);
+                }
                 flag.store(true, Ordering::Relaxed);
             });
         }
     });
-    (addr, aborted)
+    (addr, aborted, sent)
 }
 
 fn start_server() -> SocketAddr {
@@ -558,7 +563,10 @@ fn run_mux(
                     return;
                 }
             },
-            FrameKind::Pong => {},
+            // The mini server does not enforce per-stream credit: its
+            // targets only answer bytes the client already sent, so an echo
+            // workload stays far below the initial window.
+            FrameKind::Pong | FrameKind::Window => {},
             FrameKind::Reply => return, // role violation
         }
     }
@@ -592,7 +600,12 @@ fn socks5_connect_rep(client: SocketAddr, host: &Host, port: u16) -> u8 {
 }
 
 fn socks5_connect_raw(client: SocketAddr, host: &Host, port: u16) -> (TcpStream, u8) {
-    let mut s = timed(TcpStream::connect(client).unwrap());
+    let s = timed(TcpStream::connect(client).unwrap());
+    socks5_handshake(s, host, port)
+}
+
+/// SOCKS5 no-auth + CONNECT on an already-connected inbound socket.
+fn socks5_handshake(mut s: TcpStream, host: &Host, port: u16) -> (TcpStream, u8) {
     s.write_all(&[0x05, 1, 0x00]).unwrap();
     let mut method = [0u8; 2];
     s.read_exact(&mut method).unwrap();
@@ -1125,22 +1138,29 @@ fn blackholed_tunnel_fails_streams_and_pool_recovers() {
     echo_roundtrip(&mut s, b"after the blackhole");
 }
 
-/// Regression: a local app that stops reading one stream fills its
-/// inbound event mailbox past the byte budget. The demux must abort only
-/// that stream instead of parking the tunnel and delaying every sibling
-/// stream.
+/// Regression: a compliant peer must be throttled by the per-stream credit
+/// window when its local reader stalls, keeping the stalled stream alive
+/// instead of tripping the 1 MiB mailbox abort, and never delaying a
+/// sibling stream on the same tunnel.
 #[test]
-fn stalled_stream_does_not_block_sibling() {
-    let (firehose, aborted) = start_firehose();
+fn stalled_stream_is_throttled_by_credit_and_sibling_runs() {
+    let (firehose, aborted, sent) = start_firehose();
     let echo = start_echo();
     let server = start_server();
     let client = start_client_with(server, 0, 1);
     let target = Host::Ip("127.0.0.1".parse().unwrap());
 
     let stalled = socks5_connect(client, &target, firehose.port());
-    // The stalled target connection is torn down once the demux aborts the
-    // slow stream, proving the queue actually filled and got dropped.
-    wait_until("stalled stream abort", || aborted.load(Ordering::Relaxed));
+    // Data flows past one initial window while the local reader stays
+    // silent: credit updates keep the target throttled below the abort
+    // budget.
+    wait_until("firehose pushed a window of data", || {
+        sent.load(Ordering::Relaxed) >= INITIAL_WINDOW as usize
+    });
+    assert!(
+        !aborted.load(Ordering::Relaxed),
+        "compliant slow reader must be throttled by credit, not aborted"
+    );
 
     let t0 = Instant::now();
     let mut sibling = socks5_connect(client, &target, echo.port());
@@ -1150,5 +1170,174 @@ fn stalled_stream_does_not_block_sibling() {
         "sibling stream delayed by the stalled stream ({:?})",
         t0.elapsed()
     );
+    assert!(
+        !aborted.load(Ordering::Relaxed),
+        "sibling traffic must not abort the throttled stream"
+    );
+
+    // Dropping the local app closes the stream; the target connection is
+    // torn down on the next write.
     drop(stalled);
+    wait_until("stalled target teardown", || {
+        aborted.load(Ordering::Relaxed)
+    });
+}
+
+/// Hostile mux server: answers every OPEN with REPLY OK, then blasts
+/// 16 KiB DATA frames on the stream ignoring all WINDOW credit. Returns
+/// the address plus counters for DATA bytes sent and CLOSE frames seen.
+fn start_hostile_blaster() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let sent_flag = Arc::clone(&sent);
+    let closed_flag = Arc::clone(&closed);
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let sent = Arc::clone(&sent_flag);
+            let closed = Arc::clone(&closed_flag);
+            thread::spawn(move || {
+                let mut t = Transmission::new(conn, ObfuscationKey::default());
+                if t.handshake_server(9, true).is_err() {
+                    return;
+                }
+                let (session, io) = t.into_session();
+                let (stx, mut srx) = session.split();
+                let writer = Arc::new(SyncWriter(Mutex::new((
+                    stx,
+                    io.try_clone().expect("clone hostile stream"),
+                ))));
+                let mut io = io;
+                let stop = Arc::new(AtomicBool::new(false));
+                let mut buf = Vec::new();
+                while let Some(msg) = next_frame(&mut srx, &mut io, &mut buf) {
+                    let Ok((kind, sid, _)) = parse_frame(&msg) else {
+                        return;
+                    };
+                    match kind {
+                        FrameKind::Open => {
+                            if writer.send(FrameKind::Reply, sid, &[STATUS_OK]).is_err() {
+                                return;
+                            }
+                            let writer = Arc::clone(&writer);
+                            let sent = Arc::clone(&sent);
+                            let stop = Arc::clone(&stop);
+                            thread::spawn(move || {
+                                // Cap the blast so a regression that fails to
+                                // abort cannot spin forever.
+                                const MAX_BLAST: usize = 32 * 1024 * 1024;
+                                let chunk = vec![0x5a_u8; 16 * 1024];
+                                let mut total = 0usize;
+                                while !stop.load(Ordering::Relaxed) && total < MAX_BLAST {
+                                    if writer.send(FrameKind::Data, sid, &chunk).is_err() {
+                                        return;
+                                    }
+                                    total += chunk.len();
+                                    sent.fetch_add(chunk.len(), Ordering::Relaxed);
+                                }
+                            });
+                        },
+                        // WINDOW is deliberately ignored: the hostile peer
+                        // never honours receive credit.
+                        FrameKind::Window
+                        | FrameKind::Data
+                        | FrameKind::Eof
+                        | FrameKind::Reply
+                        | FrameKind::Pong => {},
+                        FrameKind::Close => {
+                            closed.fetch_add(1, Ordering::Relaxed);
+                            stop.store(true, Ordering::Relaxed);
+                        },
+                        FrameKind::Ping => {
+                            let _ = writer.send(FrameKind::Pong, sid, &[]);
+                        },
+                    }
+                }
+            });
+        }
+    });
+    (addr, sent, closed)
+}
+
+/// A peer that ignores WINDOW credit must be stopped by the 1 MiB inbound
+/// mailbox abort: the demux closes that stream only (peer sees CLOSE and
+/// the local socks connection ends).
+#[test]
+fn hostile_peer_ignoring_window_is_aborted() {
+    let (server, sent, closed) = start_hostile_blaster();
+    let client = start_client_full(server, 5, 0, 1, 64);
+    let target = Host::Ip("127.0.0.1".parse().unwrap());
+
+    // The local app never reads, so once the kernel buffers fill the peer
+    // ignores our WINDOW credit and only the mailbox abort protects us.
+    let (mut s, rep) = socks5_connect_raw(client, &target, 80);
+    assert_eq!(rep, 0x00, "hostile server accepted OPEN");
+
+    wait_until("mailbox abort sends CLOSE", || {
+        closed.load(Ordering::Relaxed) >= 1
+    });
+    assert!(
+        sent.load(Ordering::Relaxed) > 4 * INITIAL_WINDOW as usize,
+        "peer must have blasted past the abort budget, sent {}",
+        sent.load(Ordering::Relaxed)
+    );
+
+    // The aborted stream is closed on the socks side as well: drain the
+    // kernel-buffered prefix and observe EOF/error (never a timeout).
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {},
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                panic!("aborted socks stream stayed open");
+            },
+            Err(_) => break,
+        }
+    }
+}
+
+/// One pool tunnel (`pool_size = 1`) shared by a bulk echo stream and
+/// repeated small interactive requests: the fair scheduler must keep
+/// interactive latency bounded while the bulk transfer completes.
+#[test]
+fn interactive_stays_responsive_while_bulk_stream_runs() {
+    let echo = start_echo();
+    let server = start_server();
+    let client = start_client_full(server, 5, 0, 1, 64);
+    let target = Host::Ip("127.0.0.1".parse().unwrap());
+
+    let bulk_len = 2 * 1024 * 1024;
+    let bulk_target = target.clone();
+    let bulk = thread::spawn(move || {
+        let mut s = socks5_connect(client, &bulk_target, echo.port());
+        let payload: Vec<u8> = (0..bulk_len)
+            .map(|i| u8::try_from(i & 0xff).unwrap())
+            .collect();
+        s.write_all(&payload).unwrap();
+        let mut got = vec![0u8; bulk_len];
+        s.read_exact(&mut got).unwrap();
+        assert_eq!(got, payload);
+    });
+    // Let the bulk stream build a backlog on the shared tunnel.
+    thread::sleep(Duration::from_millis(100));
+
+    let mut interactive = socks5_connect(client, &target, echo.port());
+    let mut worst = Duration::ZERO;
+    for i in 0..40u8 {
+        let t0 = Instant::now();
+        echo_roundtrip(&mut interactive, &[i; 64]);
+        worst = worst.max(t0.elapsed());
+    }
+    assert!(
+        worst < Duration::from_secs(1),
+        "interactive latency under bulk load: {worst:?}"
+    );
+    bulk.join().unwrap();
 }

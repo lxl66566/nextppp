@@ -19,6 +19,7 @@ use std::{
 };
 
 use nextppp_common::{
+    flow::TunnelQueue,
     mux::{CONTROL_STREAM, FrameKind, encode_varint},
     tunnel::{
         BufferPool, FrameError, FrameReader, IDLE_TIMEOUT, OutFrame, PING_INTERVAL, TxWire,
@@ -26,7 +27,6 @@ use nextppp_common::{
     },
 };
 use nextppp_core::{Error, ObfuscationKey, SessionRole, SessionRx, SessionTx, Transmission};
-use tokio::sync::mpsc;
 
 /// Handshakes a loopback pair and returns both ends as split async
 /// halves over tokio streams.
@@ -66,11 +66,11 @@ async fn writer_reader_roundtrip_mixed_sizes() {
     let (s_rd, _sw) = s_sock.into_split();
     drop(c_rd);
 
-    let (out_tx, out_rx) = mpsc::channel::<OutFrame>(256);
+    let queue = TunnelQueue::new(BufferPool::default());
     let writer = tokio::spawn(run_writer(
         TxWire::Session(Box::new(c_txs)),
         c_wr,
-        out_rx,
+        queue.sink(),
         BufferPool::default(),
     ));
     let mut reader = FrameReader::new(s_rxs, s_rd, BufferPool::default());
@@ -82,22 +82,23 @@ async fn writer_reader_roundtrip_mixed_sizes() {
         vec![0xaa; 60_000],
     ];
     for (i, p) in (1u32..).zip(payloads.iter()) {
-        out_tx
-            .send(OutFrame::new(FrameKind::Data, i, p.clone()))
-            .await
-            .unwrap();
+        queue.open_stream(i);
+        queue.send_data(i, p.clone()).await.unwrap();
     }
-    for (i, p) in payloads.iter().enumerate() {
+    // Streams interleave round-robin; each payload must arrive on its own
+    // stream intact.
+    for _ in 0..payloads.len() {
         let frame = reader.next().await.unwrap().expect("frame");
+        let idx = (frame.stream - 1) as usize;
         assert_eq!(
-            (frame.kind, frame.stream, &frame.payload[..]),
-            (FrameKind::Data, i as u32 + 1, &p[..])
+            (frame.kind, &frame.payload[..]),
+            (FrameKind::Data, &payloads[idx][..])
         );
     }
 
-    // Dropping every sender ends the writer, which shuts the write half
-    // down: the reader observes a clean tunnel EOF (Ok(None)).
-    drop(out_tx);
+    // Dropping every queue handle ends the writer, which shuts the write
+    // half down: the reader observes a clean tunnel EOF (Ok(None)).
+    drop(queue);
     writer.await.unwrap();
     assert_eq!(reader.next().await.unwrap(), None);
 }
@@ -108,35 +109,44 @@ async fn backlog_is_batched_but_order_preserved() {
     let (_cr, c_wr) = c_sock.into_split();
     let (s_rd, _sw) = s_sock.into_split();
 
-    // Fill the channel faster than the writer drains: exercises the
-    // try_recv batching path without depending on timing.
+    // Fill the queue faster than the writer drains: exercises the
+    // try_next batching path without depending on timing. Streams
+    // interleave round-robin, each keeping its own FIFO order.
     const N: u32 = 500;
+    const STREAMS: u32 = 8;
 
-    let (out_tx, out_rx) = mpsc::channel::<OutFrame>(4096);
+    let queue = TunnelQueue::new(BufferPool::default());
     tokio::spawn(run_writer(
         TxWire::Session(Box::new(c_txs)),
         c_wr,
-        out_rx,
+        queue.sink(),
         BufferPool::default(),
     ));
     let mut reader = FrameReader::new(s_rxs, s_rd, BufferPool::default());
+    for sid in 1..=STREAMS {
+        queue.open_stream(sid);
+    }
 
     for i in 0..N {
-        out_tx
-            .send(OutFrame::new(
-                FrameKind::Data,
-                i,
-                format!("frame-{i}").into_bytes(),
-            ))
+        let sid = i % STREAMS + 1;
+        queue
+            .send_data(sid, format!("frame-{i}").into_bytes())
             .await
             .unwrap();
     }
-    for i in 0..N {
+    let mut next_seq = vec![0u32; STREAMS as usize];
+    for _ in 0..N {
         let frame = reader.next().await.unwrap().expect("frame");
         assert_eq!(frame.kind, FrameKind::Data);
-        assert_eq!(frame.stream, i);
-        assert_eq!(frame.payload, format!("frame-{i}").as_bytes());
+        let idx = (frame.stream - 1) as usize;
+        let expected = format!("frame-{}", next_seq[idx] * STREAMS + frame.stream - 1);
+        assert_eq!(frame.payload, expected.as_bytes());
+        next_seq[idx] += 1;
     }
+    let expected_counts: Vec<u32> = (0..STREAMS)
+        .map(|s| N.div_ceil(STREAMS) - u32::from(s >= N % STREAMS))
+        .collect();
+    assert_eq!(next_seq, expected_counts);
 }
 
 #[tokio::test]
@@ -145,29 +155,28 @@ async fn bidirectional_simultaneous() {
     let (c_rd, c_wr) = c_sock.into_split();
     let (s_rd, s_wr) = s_sock.into_split();
 
-    let (c_tx, c_rx) = mpsc::channel::<OutFrame>(256);
-    let (s_tx, s_rx) = mpsc::channel::<OutFrame>(256);
+    let c_queue = TunnelQueue::new(BufferPool::default());
+    let s_queue = TunnelQueue::new(BufferPool::default());
+    c_queue.open_stream(1);
+    s_queue.open_stream(1);
     tokio::spawn(run_writer(
         TxWire::Session(Box::new(c_txs)),
         c_wr,
-        c_rx,
+        c_queue.sink(),
         BufferPool::default(),
     ));
     tokio::spawn(run_writer(
         TxWire::Session(Box::new(s_txs)),
         s_wr,
-        s_rx,
+        s_queue.sink(),
         BufferPool::default(),
     ));
     let mut client_reader = FrameReader::new(c_rxs, c_rd, BufferPool::default());
     let mut server_reader = FrameReader::new(s_rxs, s_rd, BufferPool::default());
 
     let up = tokio::spawn(async move {
-        for i in 0..100u32 {
-            c_tx.send(OutFrame::new(FrameKind::Data, 1, vec![b'u'; 1024]))
-                .await
-                .unwrap();
-            let _ = i;
+        for _ in 0..100u32 {
+            c_queue.send_data(1, vec![b'u'; 1024]).await.unwrap();
         }
         for _ in 0..100u32 {
             server_reader.next().await.unwrap().expect("up frame");
@@ -175,9 +184,7 @@ async fn bidirectional_simultaneous() {
     });
     let down = tokio::spawn(async move {
         for _ in 0..100u32 {
-            s_tx.send(OutFrame::new(FrameKind::Data, 1, vec![b'd'; 1024]))
-                .await
-                .unwrap();
+            s_queue.send_data(1, vec![b'd'; 1024]).await.unwrap();
         }
         for _ in 0..100u32 {
             client_reader.next().await.unwrap().expect("down frame");
@@ -199,11 +206,11 @@ async fn prefix_framing_roundtrip_and_clean_eof() {
     let (b_r, _b_w) = tokio::io::split(b);
     drop(a_r);
 
-    let (out_tx, out_rx) = mpsc::channel::<OutFrame>(256);
+    let queue = TunnelQueue::new(BufferPool::default());
     let writer = tokio::spawn(run_writer(
         TxWire::Prefix,
         a_w,
-        out_rx,
+        queue.sink(),
         BufferPool::default(),
     ));
     let mut reader = FrameReader::prefix(b_r, BufferPool::default());
@@ -215,20 +222,21 @@ async fn prefix_framing_roundtrip_and_clean_eof() {
         vec![0xaa; 60_000],
     ];
     for (i, p) in (1u32..).zip(payloads.iter()) {
-        out_tx
-            .send(OutFrame::new(FrameKind::Data, i, p.clone()))
-            .await
-            .unwrap();
+        queue.open_stream(i);
+        queue.send_data(i, p.clone()).await.unwrap();
     }
-    for (i, p) in payloads.iter().enumerate() {
+    // Streams interleave round-robin; each payload must arrive on its own
+    // stream intact.
+    for _ in 0..payloads.len() {
         let frame = reader.next().await.unwrap().expect("frame");
+        let idx = (frame.stream - 1) as usize;
         assert_eq!(
-            (frame.kind, frame.stream, &frame.payload[..]),
-            (FrameKind::Data, i as u32 + 1, &p[..])
+            (frame.kind, &frame.payload[..]),
+            (FrameKind::Data, &payloads[idx][..])
         );
     }
 
-    drop(out_tx);
+    drop(queue);
     writer.await.unwrap();
     assert_eq!(reader.next().await.unwrap(), None);
 }
@@ -275,11 +283,12 @@ async fn writer_emits_ping_only_while_outbound_idle() {
     let ((c_txs, _, c_sock), (_, s_rxs, s_sock)) = tunnel_pair();
     let (_cr, c_wr) = c_sock.into_split();
     let (s_rd, _sw) = s_sock.into_split();
-    let (out_tx, out_rx) = mpsc::channel::<OutFrame>(16);
+    let queue = TunnelQueue::new(BufferPool::default());
+    queue.open_stream(7);
     let _writer = tokio::spawn(run_writer(
         TxWire::Session(Box::new(c_txs)),
         c_wr,
-        out_rx,
+        queue.sink(),
         BufferPool::default(),
     ));
     let mut reader = FrameReader::new(s_rxs, s_rd, BufferPool::default());
@@ -288,10 +297,7 @@ async fn writer_emits_ping_only_while_outbound_idle() {
     // timer: the reader sees the DATA frames without an interleaved PING.
     for i in 0..2u8 {
         tokio::time::sleep(PING_INTERVAL * 2 / 3).await;
-        out_tx
-            .send(OutFrame::new(FrameKind::Data, 7, vec![i]))
-            .await
-            .unwrap();
+        queue.send_data(7, vec![i]).await.unwrap();
         let frame = reader.next().await.unwrap().expect("data frame");
         assert_eq!(
             (frame.kind, frame.stream, frame.payload),
@@ -330,7 +336,7 @@ async fn reader_times_out_on_silent_peer() {
 /// Answers tunnel PINGs with PONGs (the demux-side keepalive response).
 async fn answer_pings(
     mut reader: FrameReader<tokio::net::tcp::OwnedReadHalf>,
-    out: mpsc::Sender<OutFrame>,
+    queue: TunnelQueue,
     pings: Arc<AtomicUsize>,
 ) {
     loop {
@@ -338,8 +344,8 @@ async fn answer_pings(
             Ok(Some(frame)) => {
                 if frame.kind == FrameKind::Ping {
                     pings.fetch_add(1, Ordering::Relaxed);
-                    if out
-                        .send(OutFrame::bare(FrameKind::Pong, CONTROL_STREAM))
+                    if queue
+                        .send_control(OutFrame::bare(FrameKind::Pong, CONTROL_STREAM))
                         .await
                         .is_err()
                     {
@@ -358,29 +364,29 @@ async fn heartbeat_keeps_idle_tunnel_alive() {
     let ((c_txs, c_rxs, c_sock), (s_txs, s_rxs, s_sock)) = tunnel_pair();
     let (c_rd, c_wr) = c_sock.into_split();
     let (s_rd, s_wr) = s_sock.into_split();
-    let (c_out_tx, c_out_rx) = mpsc::channel(16);
-    let (s_out_tx, s_out_rx) = mpsc::channel(16);
+    let c_queue = TunnelQueue::new(BufferPool::default());
+    let s_queue = TunnelQueue::new(BufferPool::default());
     tokio::spawn(run_writer(
         TxWire::Session(Box::new(c_txs)),
         c_wr,
-        c_out_rx,
+        c_queue.sink(),
         BufferPool::default(),
     ));
     tokio::spawn(run_writer(
         TxWire::Session(Box::new(s_txs)),
         s_wr,
-        s_out_rx,
+        s_queue.sink(),
         BufferPool::default(),
     ));
     let pings = Arc::new(AtomicUsize::new(0));
     let client = tokio::spawn(answer_pings(
         FrameReader::new(c_rxs, c_rd, BufferPool::default()),
-        c_out_tx,
+        c_queue,
         Arc::clone(&pings),
     ));
     let server = tokio::spawn(answer_pings(
         FrameReader::new(s_rxs, s_rd, BufferPool::default()),
-        s_out_tx,
+        s_queue,
         Arc::clone(&pings),
     ));
 

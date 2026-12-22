@@ -10,6 +10,7 @@ pub mod addr;
 pub mod config;
 pub mod dns;
 pub mod endpoint;
+pub mod flow;
 pub mod fmt;
 pub mod link;
 pub mod listen;

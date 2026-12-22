@@ -24,17 +24,15 @@ use aggligator::{
     io::{IoRx, IoTx},
 };
 use nextppp_common::{
+    flow::TunnelQueue,
     link::{LinkReadHalf, LinkWriteHalf, bond_cfg, split_link},
-    tunnel::{BufferPool, FrameReader, OutFrame, TxWire, run_writer},
+    tunnel::{BufferPool, FrameReader, TxWire, run_writer},
 };
 use nextppp_core::Session;
 use spdlog::prelude::*;
-use tokio::{
-    io::{AsyncRead, ReadBuf},
-    sync::mpsc,
-};
+use tokio::io::{AsyncRead, ReadBuf};
 
-use crate::{OUTBOUND_BOUND, ServerRuntime, ServerStats, run_demux};
+use crate::{ServerRuntime, ServerStats, run_demux};
 
 /// Link read half over a tokio TCP read half.
 type LinkRead = LinkReadHalf<tokio::net::tcp::OwnedReadHalf>;
@@ -114,14 +112,14 @@ pub(crate) async fn run_bonded(incoming: AggIncoming, rt: ServerRuntime, stats: 
 
     let (rh, wh) = channel.into_stream().into_split();
     let pool = BufferPool::default();
-    let (out_tx, out_rx) = mpsc::channel::<OutFrame>(OUTBOUND_BOUND);
-    let mut writer = tokio::spawn(run_writer(TxWire::Prefix, wh, out_rx, pool.clone()));
+    let queue = TunnelQueue::new(pool.clone());
+    let mut writer = tokio::spawn(run_writer(TxWire::Prefix, wh, queue.sink(), pool.clone()));
     let reader = FrameReader::prefix(rh, pool.clone());
     info!("bond channel {id:016x} established");
     run_demux(
         reader,
         &mut writer,
-        out_tx,
+        queue,
         &rt,
         &format!("bond {id:016x}"),
         &stats,

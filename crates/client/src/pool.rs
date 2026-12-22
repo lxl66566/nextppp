@@ -43,25 +43,23 @@ use anyhow::Context;
 use nextppp_common::{
     Endpoint,
     addr::ProxyAddr,
+    flow::TunnelQueue,
     fmt_duration,
-    mux::{CONTROL_STREAM, FrameHeader, FrameKind, REPLY_OK, StreamId},
+    mux::{CONTROL_STREAM, FrameHeader, FrameKind, REPLY_OK, StreamId, decode_window},
     pump,
     tunnel::{
-        BufferPool, FrameReader, OutFrame, StreamEvent, StreamEvents, StreamRegistry, TxWire,
-        route_stream, run_writer, stream_channel,
+        BufferPool, FrameReader, OutFrame, StreamEvent, StreamEvents, StreamRegistry, StreamSender,
+        TxWire, route_stream, run_writer, stream_channel,
     },
 };
 use nextppp_core::{Session, SessionRole, Transmission};
 use spdlog::prelude::*;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Notify, mpsc, oneshot},
+    sync::{Notify, oneshot},
 };
 
 use crate::ClientRuntime;
-
-/// Per-tunnel outbound channel bound (frames).
-const OUTBOUND_BOUND: usize = 256;
 
 /// Stream id used for the OPEN pipelined into a dedicated dial's
 /// handshake: the first id [`Tunnel::alloc_stream`] hands out on a fresh
@@ -336,16 +334,10 @@ impl<D: TunnelDialer> Pool<D> {
         }
     }
 
-    /// Least-loaded live tunnel with stream capacity left.
+    /// Live tunnel with the fewest in-flight bytes and stream capacity
+    /// left. The stream cap is hard; load only orders eligible tunnels.
     fn pick(&self) -> Option<Arc<Tunnel>> {
-        self.inner
-            .tunnels
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|t| t.alive() && t.streams.load(Ordering::Relaxed) < self.params.max_streams)
-            .min_by_key(|t| t.streams.load(Ordering::Relaxed))
-            .cloned()
+        pick_tunnel(&self.inner.tunnels.lock().unwrap(), self.params.max_streams)
     }
 
     /// Whether the pool still holds a live tunnel. `pick` returning `None`
@@ -357,14 +349,25 @@ impl<D: TunnelDialer> Pool<D> {
     }
 }
 
-/// One mux tunnel: the writer channel, the OPEN waiters and the live
+/// Selects the live tunnel with the fewest in-flight bytes below the hard
+/// stream cap.
+fn pick_tunnel(tunnels: &[Arc<Tunnel>], max_streams: u32) -> Option<Arc<Tunnel>> {
+    tunnels
+        .iter()
+        .filter(|t| t.alive() && t.streams.load(Ordering::Relaxed) < max_streams)
+        .min_by_key(|t| (t.load_bytes(), t.streams.load(Ordering::Relaxed)))
+        .cloned()
+}
+
+/// One mux tunnel: the outbound scheduler, the OPEN waiters and the live
 /// stream registry shared with the reader task.
 pub struct Tunnel {
     /// Server-assigned session id (log correlation).
     id: u128,
     /// Shared payload buffer pool of this tunnel's streams.
     buffers: BufferPool,
-    out: mpsc::Sender<OutFrame>,
+    /// Outbound scheduler and per-stream flow state.
+    queue: TunnelQueue,
     registry: StreamRegistry,
     pending: Mutex<HashMap<StreamId, oneshot::Sender<bool>>>,
     next_stream: AtomicU32,
@@ -439,11 +442,29 @@ impl Tunnel {
         }
     }
 
-    /// Removes every trace of a stream and frees its load slot.
+    /// Removes the pending-OPEN waiter, the mailbox sender and the stream
+    /// load slot. Queue flow state is released by the caller according to
+    /// how the stream ended ([`TunnelQueue::finish_stream`] vs
+    /// [`TunnelQueue::remove_stream`]).
     fn unregister(&self, sid: StreamId) {
         self.pending.lock().unwrap().remove(&sid);
         self.registry.lock().unwrap().remove(&sid);
         self.streams.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// In-flight bytes of this tunnel: outbound DATA not yet consumed by
+    /// the peer (queued or already in the carrier pipe) plus bytes still
+    /// queued in the streams' inbound mailboxes. Drives least-loaded pool
+    /// selection ahead of the raw stream-count cap.
+    fn load_bytes(&self) -> usize {
+        let inbound: usize = self
+            .registry
+            .lock()
+            .unwrap()
+            .values()
+            .map(StreamSender::queued_bytes)
+            .sum();
+        self.queue.in_flight_bytes() + inbound
     }
 
     /// Registers a stream slot; the demux may deliver frames for `sid` as
@@ -454,6 +475,7 @@ impl Tunnel {
     ) -> (oneshot::Receiver<bool>, StreamEvents) {
         let (reply_tx, reply_rx) = oneshot::channel();
         let (ev_tx, ev_rx) = stream_channel();
+        self.queue.open_stream(sid);
         self.pending.lock().unwrap().insert(sid, reply_tx);
         self.registry.lock().unwrap().insert(sid, ev_tx);
         self.streams.fetch_add(1, Ordering::Relaxed);
@@ -480,16 +502,18 @@ impl Tunnel {
             }),
             Ok(Ok(false)) => {
                 self.unregister(sid);
+                self.queue.remove_stream(sid);
                 Err(RefusedTarget(format!("{}:{}", addr.host.to_display(), addr.port)).into())
             },
             // Pending waiters are dropped by mark_dead: the tunnel is dead.
             Ok(Err(_)) => {
                 self.unregister(sid);
+                self.queue.remove_stream(sid);
                 anyhow::bail!("tunnel {:016x} died while opening stream {sid}", self.id)
             },
             Err(_) => {
                 self.unregister(sid);
-                let _ = self.out.try_send(OutFrame::bare(FrameKind::Close, sid));
+                self.queue.close_stream(sid);
                 anyhow::bail!(
                     "stream {sid} to {}:{}: REPLY timed out",
                     addr.host.to_display(),
@@ -515,12 +539,13 @@ impl Tunnel {
         let mut payload = Vec::new();
         addr.encode_into(&mut payload);
         if self
-            .out
-            .send(OutFrame::new(FrameKind::Open, sid, payload))
+            .queue
+            .send_control(OutFrame::new(FrameKind::Open, sid, payload))
             .await
             .is_err()
         {
             self.unregister(sid);
+            self.queue.remove_stream(sid);
             self.mark_dead();
             anyhow::bail!("tunnel {:016x} closed before OPEN", self.id);
         }
@@ -561,10 +586,10 @@ impl Stream {
         self.sid
     }
 
-    /// Outbound frame channel of the owning tunnel.
+    /// Outbound scheduler handle of the owning tunnel.
     #[must_use]
-    pub fn out(&self) -> &mpsc::Sender<OutFrame> {
-        &self.tunnel.out
+    pub fn queue(&self) -> TunnelQueue {
+        self.tunnel.queue.clone()
     }
 
     /// Shared payload buffer pool of the owning tunnel.
@@ -592,11 +617,10 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.tunnel.unregister(self.sid);
-        if !self.graceful {
-            let _ = self
-                .tunnel
-                .out
-                .try_send(OutFrame::bare(FrameKind::Close, self.sid));
+        if self.graceful {
+            self.tunnel.queue.finish_stream(self.sid);
+        } else {
+            self.tunnel.queue.close_stream(self.sid);
         }
         // Dedicated tunnels (no pool back-reference) die with their stream.
         if self.tunnel.pool.strong_count() == 0 {
@@ -795,12 +819,12 @@ where
         ctx,
         pipelined,
     } = ends;
-    let (out_tx, out_rx) = mpsc::channel(OUTBOUND_BOUND);
-    let writer = tokio::spawn(run_writer(wire, write, out_rx, buffers.clone()));
+    let queue = TunnelQueue::new(buffers.clone());
+    let writer = tokio::spawn(run_writer(wire, write, queue.sink(), buffers.clone()));
     let tunnel = Arc::new(Tunnel {
         id,
         buffers,
-        out: out_tx,
+        queue,
         registry: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
         next_stream: AtomicU32::new(pipelined.unwrap_or(0)),
@@ -843,27 +867,46 @@ async fn run_reader<R: AsyncRead + Unpin>(
                             &tunnel.registry,
                             frame.stream,
                             StreamEvent::Data(frame.payload),
-                            &tunnel.out,
+                            &tunnel.queue,
                         ),
                         FrameKind::Eof => {
                             route_stream(
                                 &tunnel.registry,
                                 frame.stream,
                                 StreamEvent::Eof,
-                                &tunnel.out,
+                                &tunnel.queue,
                             );
                         },
                         FrameKind::Close => {
                             // Dropping the sender ends the stream's pump.
                             tunnel.registry.lock().unwrap().remove(&frame.stream);
+                            tunnel.queue.remove_stream(frame.stream);
+                        },
+                        FrameKind::Window => match decode_window(&frame.payload) {
+                            Ok(credit) => {
+                                if let Err(e) = tunnel.queue.on_window(frame.stream, credit) {
+                                    warn!(
+                                        "{subject} stream {} malformed WINDOW: {e}",
+                                        frame.stream
+                                    );
+                                    break;
+                                }
+                            },
+                            Err(e) => {
+                                warn!(
+                                    "{subject} stream {} malformed WINDOW: {e}",
+                                    frame.stream
+                                );
+                                break;
+                            },
                         },
                         // Answer keepalive without parking the demux: a
-                        // full outbound channel already carries frames
+                        // full outbound queue already carries frames
                         // toward the peer, so a dropped PONG loses nothing.
                         FrameKind::Ping => {
                             let _ = tunnel
-                                .out
-                                .try_send(OutFrame::bare(FrameKind::Pong, CONTROL_STREAM));
+                                .queue
+                                .try_control(OutFrame::bare(FrameKind::Pong, CONTROL_STREAM));
                         },
                         // The frame's arrival already re-armed the
                         // reader's inbound deadline.
@@ -981,6 +1024,85 @@ mod tests {
     use nextppp_core::Error as CoreError;
 
     use super::*;
+
+    fn test_tunnel() -> Arc<Tunnel> {
+        let buffers = BufferPool::default();
+        Arc::new(Tunnel {
+            id: 1,
+            buffers: buffers.clone(),
+            queue: TunnelQueue::new(buffers),
+            registry: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            next_stream: AtomicU32::new(0),
+            streams: AtomicU32::new(0),
+            alive: AtomicBool::new(true),
+            reader: Mutex::new(None),
+            teardown: Mutex::new(None),
+            ctx: Mutex::new(None),
+            pool: Weak::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn pick_prefers_lower_in_flight_bytes_and_honours_stream_cap() {
+        let idle = test_tunnel();
+        let outbound = test_tunnel();
+        outbound.streams.store(1, Ordering::Relaxed);
+        outbound.queue.open_stream(1);
+        outbound.queue.send_data(1, vec![0u8; 4096]).await.unwrap();
+        assert_eq!(outbound.load_bytes(), 4096);
+        assert!(Arc::ptr_eq(
+            &pick_tunnel(&[Arc::clone(&outbound), Arc::clone(&idle)], 64).unwrap(),
+            &idle
+        ));
+
+        // Inbound mailbox backlog counts towards the load as well.
+        let inbound = test_tunnel();
+        inbound.streams.store(1, Ordering::Relaxed);
+        let (tx, _rx) = stream_channel();
+        inbound.registry.lock().unwrap().insert(1, tx);
+        route_stream(
+            &inbound.registry,
+            1,
+            StreamEvent::Data(vec![0u8; 100_000]),
+            &inbound.queue,
+        );
+        assert_eq!(inbound.load_bytes(), 100_000);
+        assert!(Arc::ptr_eq(
+            &pick_tunnel(&[Arc::clone(&inbound), Arc::clone(&outbound)], 64).unwrap(),
+            &outbound
+        ));
+
+        // The stream cap is hard even for a zero-load tunnel.
+        let saturated = test_tunnel();
+        saturated.streams.store(64, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(
+            &pick_tunnel(&[Arc::clone(&saturated), Arc::clone(&outbound)], 64).unwrap(),
+            &outbound
+        ));
+
+        // Equal byte load prefers fewer streams: a tunnel whose frames are
+        // already in the carrier pipe (zero queued bytes, spent credit)
+        // must still lose to an idle one.
+        let in_pipe = test_tunnel();
+        in_pipe.streams.store(1, Ordering::Relaxed);
+        in_pipe.queue.open_stream(1);
+        in_pipe.queue.send_data(1, vec![0u8; 4096]).await.unwrap();
+        while in_pipe.queue.sink().try_next().is_some() {}
+        let fresh = test_tunnel();
+        assert!(Arc::ptr_eq(
+            &pick_tunnel(&[Arc::clone(&in_pipe), Arc::clone(&fresh)], 64).unwrap(),
+            &fresh
+        ));
+        // Zero-load tie also prefers fewer streams.
+        let one_idle_stream = test_tunnel();
+        one_idle_stream.streams.store(1, Ordering::Relaxed);
+        one_idle_stream.queue.open_stream(1);
+        assert!(Arc::ptr_eq(
+            &pick_tunnel(&[Arc::clone(&one_idle_stream), Arc::clone(&fresh)], 64).unwrap(),
+            &fresh
+        ));
+    }
 
     #[test]
     fn retryable_classification() {

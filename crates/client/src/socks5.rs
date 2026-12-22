@@ -88,9 +88,9 @@ async fn negotiate_and_forward<D: TunnelDialer>(
                 .context("reply succeeded")?;
             let started = Instant::now();
             let sid = tun.sid();
-            let out = tun.out().clone();
+            let queue = tun.queue();
             let pool = tun.buffer_pool();
-            let o = tunnel::pump_stream(stream, sid, tun.take_events(), out, pool).await;
+            let o = tunnel::pump_stream(stream, sid, tun.take_events(), queue, pool).await;
             stats.bytes_up.fetch_add(o.up, Ordering::Relaxed);
             stats.bytes_down.fetch_add(o.down, Ordering::Relaxed);
             if o.end.is_graceful() {

@@ -3,10 +3,12 @@
 //! transport-free [`Session`] codec halves.
 //!
 //! The writer owns the tx cipher and the socket write half; every stream
-//! queues [`OutFrame`]s onto a bounded channel (backpressure: a full
-//! channel stalls the sending stream's local reader). The reader owns the
-//! rx cipher and reassembles frames from the byte stream — one `read(2)`
-//! may carry several frames or half of one, which the incremental
+//! queues [`OutFrame`]s onto the shared [`TunnelQueue`], which schedules
+//! control frames ahead of round-robin DATA and enforces a per-stream
+//! outbound budget (backpressure: a stream waiting for queue capacity or
+//! peer credit stalls only its own local reader). The reader owns the rx
+//! cipher and reassembles frames from the byte stream — one `read(2)` may
+//! carry several frames or half of one, which the incremental
 //! [`SessionRx::poll_frame_at`] absorbs with a read cursor. The demux
 //! never waits on a stream: each stream has a non-blocking, byte-budgeted
 //! mailbox (see [`stream_channel`]) and a consumer that lags past the
@@ -32,10 +34,11 @@ use tokio::{
 };
 
 use crate::{
+    flow::{QueueClosed, QueueSink, TunnelQueue},
     fmt::{fmt_bytes, fmt_duration},
     mux::{
-        CONTROL_STREAM, FrameHeader, FrameKind, MuxError, StreamId, decode_varint, encode_varint,
-        parse_frame,
+        CONTROL_STREAM, FrameHeader, FrameKind, INITIAL_WINDOW, MuxError, StreamId, decode_varint,
+        encode_varint, encode_window, parse_frame,
     },
     pump::routine_cause,
 };
@@ -44,7 +47,7 @@ use crate::{
 const READ_CHUNK: usize = 16 * 1024;
 
 /// Read chunk for local (app/target) sockets in stream pumps.
-const STREAM_CHUNK: usize = 16 * 1024;
+pub(crate) const STREAM_CHUNK: usize = 16 * 1024;
 
 /// Upper bound on the reassembly buffer. A frame's wire form can never
 /// exceed `BASE94_MAX_FRAME` (+ the small headers); more buffered bytes
@@ -87,7 +90,7 @@ impl BufferPool {
     const MAX_POOLED: usize = 16;
 
     /// Takes an empty buffer with at least `cap` bytes of capacity.
-    fn take(&self, cap: usize) -> Vec<u8> {
+    pub(crate) fn take(&self, cap: usize) -> Vec<u8> {
         let mut buf = self.inner.lock().unwrap().pop().unwrap_or_default();
         buf.clear();
         if buf.capacity() < cap {
@@ -98,7 +101,7 @@ impl BufferPool {
 
     /// Copies `src` into a pooled buffer; empty input yields an empty
     /// vector without touching the pool.
-    fn copy(&self, src: &[u8]) -> Vec<u8> {
+    pub(crate) fn copy(&self, src: &[u8]) -> Vec<u8> {
         if src.is_empty() {
             return Vec::new();
         }
@@ -108,7 +111,7 @@ impl BufferPool {
     }
 
     /// Returns a payload buffer once the frame using it has been written.
-    fn put(&self, mut buf: Vec<u8>) {
+    pub(crate) fn put(&self, mut buf: Vec<u8>) {
         if buf.capacity() == 0 || buf.capacity() > PPP_BUFFER_SIZE {
             return;
         }
@@ -159,8 +162,14 @@ pub enum StreamEvent {
 
 /// Byte budget of one stream's inbound event queue. The demux never
 /// blocks on a stream: a slow local consumer may lag by up to this much
-/// (absorbing transient scheduling bursts) and is aborted above it.
+/// (absorbing transient scheduling bursts) and is aborted above it. A peer
+/// that honours the advertised window stays a quarter of this budget below
+/// the threshold, so only a peer ignoring WINDOW frames reaches the abort.
 const STREAM_QUEUE_MAX: usize = 1024 * 1024;
+
+/// The initial flow-control window must leave abort headroom in the
+/// inbound mailbox.
+const _: () = assert!(INITIAL_WINDOW as usize <= STREAM_QUEUE_MAX);
 
 /// Handle the demux holds to feed one stream's pump without blocking.
 #[derive(Clone)]
@@ -229,6 +238,12 @@ impl StreamSender {
     fn abort(&self) {
         self.aborted.store(true, Ordering::Relaxed);
     }
+
+    /// Payload bytes currently queued in this stream's mailbox.
+    #[must_use]
+    pub fn queued_bytes(&self) -> usize {
+        self.queued.load(Ordering::Relaxed)
+    }
 }
 
 impl StreamEvents {
@@ -256,18 +271,18 @@ pub type StreamRegistry = Mutex<HashMap<StreamId, StreamSender>>;
 
 /// Routes one demux event to a stream pump without parking the demux. A
 /// consumer whose backlog exceeds [`STREAM_QUEUE_MAX`] is aborted: its
-/// registry entry is dropped and the peer gets CLOSE. Unknown or dead
-/// streams get CLOSE bounced too, so the peer's registry cannot leak
-/// after a close race.
+/// registry entry is dropped, its outbound queue is discarded and the peer
+/// gets CLOSE. Unknown or dead streams get CLOSE bounced too, so the
+/// peer's registry cannot leak after a close race.
 pub fn route_stream(
     registry: &StreamRegistry,
     stream: StreamId,
     ev: StreamEvent,
-    out: &mpsc::Sender<OutFrame>,
+    queue: &TunnelQueue,
 ) {
     let tx = registry.lock().unwrap().get(&stream).cloned();
     let Some(tx) = tx else {
-        let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
+        let _ = queue.try_control(OutFrame::bare(FrameKind::Close, stream));
         return;
     };
     match tx.try_push(ev) {
@@ -275,12 +290,12 @@ pub fn route_stream(
         Err(PushError::Full) => {
             tx.abort();
             registry.lock().unwrap().remove(&stream);
-            let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
+            queue.close_stream(stream);
             debug!("stream {stream} stalled, closed");
         },
         Err(PushError::Closed) => {
             registry.lock().unwrap().remove(&stream);
-            let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
+            queue.close_stream(stream);
         },
     }
 }
@@ -333,13 +348,13 @@ impl TxWire {
 pub async fn run_writer<W: AsyncWrite + Unpin>(
     mut wire: TxWire,
     mut sock: W,
-    mut rx: mpsc::Receiver<OutFrame>,
+    mut sink: QueueSink,
     pool: BufferPool,
 ) {
     let mut out = Vec::new();
     let mut ping_at = Instant::now() + PING_INTERVAL;
     'outer: loop {
-        let first = match timeout_at(ping_at, rx.recv()).await {
+        let first = match timeout_at(ping_at, sink.next()).await {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(_) => OutFrame::bare(FrameKind::Ping, CONTROL_STREAM),
@@ -351,18 +366,19 @@ pub async fn run_writer<W: AsyncWrite + Unpin>(
         if encoded.is_err() {
             break;
         }
-        // Coalesce a backlog into one write; try_recv never awaits, so
-        // the first frame's latency is untouched.
+        // Coalesce a backlog into one write; try_next never awaits, so
+        // the first frame's latency is untouched. Each pull takes control
+        // frames first, then the next fair-queued DATA frame.
         for _ in 1..WRITE_BATCH {
-            match rx.try_recv() {
-                Ok(OutFrame { header, payload }) => {
+            match sink.try_next() {
+                Some(OutFrame { header, payload }) => {
                     let encoded = wire.encode(&mut out, header.as_slice(), &payload);
                     pool.put(payload);
                     if encoded.is_err() {
                         break 'outer;
                     }
                 },
-                Err(_) => break,
+                None => break,
             }
         }
         if sock.write_all(&out).await.is_err() {
@@ -686,11 +702,12 @@ impl DirEnd {
 
 /// Local -> tunnel direction: wraps chunks in DATA frames, emits EOF on
 /// local half-close, CLOSE on local faults. Byte count goes into `bytes`
-/// so an aborted task's progress is not lost.
+/// so an aborted task's progress is not lost. Waiting for peer credit and
+/// the per-stream outbound budget stalls only this stream.
 async fn pump_up(
     mut rd: tokio::net::tcp::OwnedReadHalf,
     stream: StreamId,
-    out: mpsc::Sender<OutFrame>,
+    queue: TunnelQueue,
     bytes: Arc<AtomicU64>,
     pool: BufferPool,
 ) -> DirEnd {
@@ -702,37 +719,42 @@ async fn pump_up(
         match read {
             Ok(0) => {
                 pool.put(buf);
-                return match out.send(OutFrame::bare(FrameKind::Eof, stream)).await {
+                return match queue.send_eof(stream) {
                     Ok(()) => DirEnd::Eof,
-                    Err(_) => DirEnd::Closed("tunnel closed"),
+                    Err(e) => queue_end(e),
                 };
             },
             Ok(n) => {
                 bytes.fetch_add(n as u64, Ordering::Relaxed);
-                if out
-                    .send(OutFrame::new(FrameKind::Data, stream, buf))
-                    .await
-                    .is_err()
-                {
-                    return DirEnd::Closed("tunnel closed");
+                if let Err(e) = queue.send_data(stream, buf).await {
+                    return queue_end(e);
                 }
             },
             Err(e) => {
                 pool.put(buf);
-                let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
+                queue.close_stream(stream);
                 return classify_io_end(&e);
             },
         }
     }
 }
 
-/// Tunnel -> local direction: unwraps DATA, forwards EOF as a local
-/// write-side shutdown, ends on CLOSE or a dead tunnel (channel closed).
+/// Maps a queue refusal onto the routine pump teardown cause.
+fn queue_end(e: QueueClosed) -> DirEnd {
+    match e {
+        QueueClosed::Tunnel => DirEnd::Closed("tunnel closed"),
+        QueueClosed::Stream => DirEnd::Closed("stream closed"),
+    }
+}
+
+/// Tunnel -> local direction: unwraps DATA, returns receive credit as bytes
+/// are drained from the mailbox, forwards EOF as a local write-side
+/// shutdown, ends on CLOSE or a dead tunnel (channel closed).
 async fn pump_down(
     mut wr: tokio::net::tcp::OwnedWriteHalf,
     stream: StreamId,
     mut events: StreamEvents,
-    out: mpsc::Sender<OutFrame>,
+    queue: TunnelQueue,
     bytes: Arc<AtomicU64>,
     pool: BufferPool,
 ) -> DirEnd {
@@ -746,10 +768,23 @@ async fn pump_down(
                 if written.is_ok() {
                     bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 }
+                let len = data.len();
                 pool.put(data);
                 if let Err(e) = written {
-                    let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
+                    queue.close_stream(stream);
                     return classify_io_end(&e);
+                }
+                if let Some(credit) = queue.on_consumed(stream, len)
+                    && queue
+                        .send_control(OutFrame::new(
+                            FrameKind::Window,
+                            stream,
+                            encode_window(credit),
+                        ))
+                        .await
+                        .is_err()
+                {
+                    return DirEnd::Closed("tunnel closed");
                 }
             },
             Some(StreamEvent::Eof) => {
@@ -773,10 +808,10 @@ fn join_dir(r: Result<DirEnd, tokio::task::JoinError>) -> DirEnd {
 ///
 /// Two independent direction tasks (the old two-thread pump's async
 /// shape). They MUST be independent: a single task that blocks inside a
-/// bounded-channel `send().await` cannot drain the inbound direction
-/// meanwhile, which closes a backpressure cycle across both tunnel ends
-/// and deadlocks bulk transfers. Coordination mirrors the old
-/// `kill_session` contract: a graceful in-band half-close (EOF) leaves
+/// bounded-send `await` (queue capacity or peer credit) cannot drain the
+/// inbound direction meanwhile, which closes a backpressure cycle across
+/// both tunnel ends and deadlocks bulk transfers. Coordination mirrors the
+/// old `kill_session` contract: a graceful in-band half-close (EOF) leaves
 /// the sibling running; any other end aborts it.
 ///
 /// [`StreamEnd::Graceful`] means EOF went both ways; the caller must not
@@ -786,7 +821,7 @@ pub async fn pump_stream(
     local: TcpStream,
     stream: StreamId,
     events: StreamEvents,
-    out: mpsc::Sender<OutFrame>,
+    queue: TunnelQueue,
     pool: BufferPool,
 ) -> PumpOutcome {
     let (rd, wr) = local.into_split();
@@ -795,7 +830,7 @@ pub async fn pump_stream(
     let mut up = tokio::spawn(pump_up(
         rd,
         stream,
-        out.clone(),
+        queue.clone(),
         Arc::clone(&up_bytes),
         pool.clone(),
     ));
@@ -803,7 +838,7 @@ pub async fn pump_stream(
         wr,
         stream,
         events,
-        out,
+        queue,
         Arc::clone(&down_bytes),
         pool,
     ));
@@ -887,11 +922,14 @@ mod tests {
     #[tokio::test]
     async fn route_stream_aborts_only_the_stalled_stream() {
         let registry = StreamRegistry::default();
+        let queue = TunnelQueue::new(BufferPool::default());
+        let mut sink = queue.sink();
         let (stalled_tx, mut stalled_rx) = stream_channel();
         let (live_tx, mut live_rx) = stream_channel();
         registry.lock().unwrap().insert(1, stalled_tx);
         registry.lock().unwrap().insert(2, live_tx);
-        let (out_tx, mut out_rx) = mpsc::channel(8);
+        queue.open_stream(1);
+        queue.open_stream(2);
 
         // Fill stream 1 to its byte budget, then one more frame aborts it
         // without parking the demux or touching stream 2.
@@ -899,13 +937,13 @@ mod tests {
             &registry,
             1,
             StreamEvent::Data(vec![1; STREAM_QUEUE_MAX]),
-            &out_tx,
+            &queue,
         );
-        assert!(out_rx.try_recv().is_err(), "first frame is accepted");
-        route_stream(&registry, 1, StreamEvent::Data(vec![2]), &out_tx);
+        assert!(sink.try_next().is_none(), "first frame is accepted");
+        route_stream(&registry, 1, StreamEvent::Data(vec![2]), &queue);
 
         assert!(registry.lock().unwrap().get(&1).is_none());
-        let close = out_rx.try_recv().expect("stalled stream CLOSE");
+        let close = sink.try_next().expect("stalled stream CLOSE");
         assert_eq!(
             close.header.as_slice(),
             FrameHeader::new(FrameKind::Close, 1).as_slice()
@@ -913,8 +951,8 @@ mod tests {
         // The aborted consumer discards its queued backlog.
         assert!(stalled_rx.recv().await.is_none());
 
-        route_stream(&registry, 2, StreamEvent::Eof, &out_tx);
+        route_stream(&registry, 2, StreamEvent::Eof, &queue);
         assert!(matches!(live_rx.recv().await, Some(StreamEvent::Eof)));
-        assert!(out_rx.try_recv().is_err(), "no CLOSE for the live stream");
+        assert!(sink.try_next().is_none(), "no CLOSE for the live stream");
     }
 }

@@ -30,8 +30,9 @@ use anyhow::Context;
 use nextppp_common::{
     addr::ProxyAddr,
     config::{ObfuscationConfig, ServerConfig, SocketConfig},
+    flow::TunnelQueue,
     fmt::{fmt_bytes, fmt_duration},
-    mux::{CONTROL_STREAM, FrameKind, REPLY_OK, REPLY_REFUSED, StreamId},
+    mux::{CONTROL_STREAM, FrameKind, REPLY_OK, REPLY_REFUSED, StreamId, decode_window},
     pump, shutdown,
     tunnel::{
         self, BufferPool, FrameReader, OutFrame, StreamEvent, StreamEvents, StreamRegistry, TxWire,
@@ -41,16 +42,12 @@ use nextppp_common::{
 use nextppp_core::{ObfuscationKey, Session, SessionRole, Transmission};
 use rand::Rng;
 use spdlog::prelude::*;
-use tokio::{io::AsyncRead, sync::mpsc};
+use tokio::io::AsyncRead;
 
 mod bond;
 
 /// Heartbeat interval for the health/stats log line.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Per-tunnel outbound channel bound (frames); a full channel backpressures
-/// every stream's local reader on this tunnel.
-const OUTBOUND_BOUND: usize = 256;
 
 /// How often the accept loop polls the shutdown flag (the signal handler's
 /// wake-up connect makes this a fallback, not the trigger).
@@ -459,16 +456,16 @@ async fn run_tunnel(
     let (stx, srx) = session.split();
     let (rh, wh) = stream.into_split();
     let pool = BufferPool::default();
-    let (out_tx, out_rx) = mpsc::channel::<OutFrame>(OUTBOUND_BOUND);
+    let queue = TunnelQueue::new(pool.clone());
     let mut writer = tokio::spawn(tunnel::run_writer(
         TxWire::Session(Box::new(stx)),
         wh,
-        out_rx,
+        queue.sink(),
         pool.clone(),
     ));
     let reader = FrameReader::new(srx, rh, pool.clone());
     let subject = format!("session {sid:016x} ({peer})");
-    run_demux(reader, &mut writer, out_tx, rt, &subject, stats, pool).await;
+    run_demux(reader, &mut writer, queue, rt, &subject, stats, pool).await;
 }
 
 /// Shared demux loop of plain and bonded tunnels: routes frames from any
@@ -476,7 +473,7 @@ async fn run_tunnel(
 async fn run_demux<R: AsyncRead + Unpin>(
     mut reader: FrameReader<R>,
     writer: &mut tokio::task::JoinHandle<()>,
-    out_tx: mpsc::Sender<OutFrame>,
+    queue: TunnelQueue,
     rt: &ServerRuntime,
     subject: &str,
     stats: &Arc<ServerStats>,
@@ -499,26 +496,45 @@ async fn run_demux<R: AsyncRead + Unpin>(
                             &ctx,
                             frame.stream,
                             &frame.payload,
-                            &out_tx,
+                            &queue,
                         ),
                         FrameKind::Data => route_stream(
                             &registry,
                             frame.stream,
                             StreamEvent::Data(frame.payload),
-                            &out_tx,
+                            &queue,
                         ),
                         FrameKind::Eof => {
-                            route_stream(&registry, frame.stream, StreamEvent::Eof, &out_tx);
+                            route_stream(&registry, frame.stream, StreamEvent::Eof, &queue);
                         },
                         FrameKind::Close => {
                             registry.lock().unwrap().remove(&frame.stream);
+                            queue.remove_stream(frame.stream);
+                        },
+                        FrameKind::Window => match decode_window(&frame.payload) {
+                            Ok(credit) => {
+                                if let Err(e) = queue.on_window(frame.stream, credit) {
+                                    warn!(
+                                        "{subject} stream {} malformed WINDOW: {e}",
+                                        frame.stream
+                                    );
+                                    break;
+                                }
+                            },
+                            Err(e) => {
+                                warn!(
+                                    "{subject} stream {} malformed WINDOW: {e}",
+                                    frame.stream
+                                );
+                                break;
+                            },
                         },
                         // Answer keepalive without parking the demux: a
-                        // full outbound channel already carries frames
+                        // full outbound queue already carries frames
                         // toward the peer, so a dropped PONG loses nothing.
                         FrameKind::Ping => {
-                            let _ = out_tx
-                                .try_send(OutFrame::bare(FrameKind::Pong, CONTROL_STREAM));
+                            let _ = queue
+                                .try_control(OutFrame::bare(FrameKind::Pong, CONTROL_STREAM));
                         },
                         // The frame's arrival already re-armed the
                         // reader's inbound deadline.
@@ -570,12 +586,12 @@ struct StreamCtx {
 }
 
 /// Handles one OPEN frame: validates, registers and spawns the stream.
-fn handle_open(ctx: &StreamCtx, stream: StreamId, payload: &[u8], out: &mpsc::Sender<OutFrame>) {
+fn handle_open(ctx: &StreamCtx, stream: StreamId, payload: &[u8], queue: &TunnelQueue) {
     {
         let reg = ctx.registry.lock().unwrap();
         if reg.contains_key(&stream) {
             debug!("{} duplicate stream id {stream}", ctx.subject);
-            let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
+            let _ = queue.try_control(OutFrame::bare(FrameKind::Close, stream));
             return;
         }
         if let Some(cap) = ctx.rt.max_streams_per_conn
@@ -585,7 +601,7 @@ fn handle_open(ctx: &StreamCtx, stream: StreamId, payload: &[u8], out: &mpsc::Se
                 "{} stream {stream} rejected: per-tunnel stream limit {cap}",
                 ctx.subject
             );
-            let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
+            let _ = queue.try_control(OutFrame::bare(FrameKind::Close, stream));
             return;
         }
     }
@@ -593,13 +609,20 @@ fn handle_open(ctx: &StreamCtx, stream: StreamId, payload: &[u8], out: &mpsc::Se
         Ok(addr) => addr,
         Err(e) => {
             warn!("{} bad OPEN frame: {e}", ctx.subject);
-            let _ = out.try_send(OutFrame::bare(FrameKind::Close, stream));
+            let _ = queue.try_control(OutFrame::bare(FrameKind::Close, stream));
             return;
         },
     };
+    queue.open_stream(stream);
     let (ev_tx, ev_rx) = stream_channel();
     ctx.registry.lock().unwrap().insert(stream, ev_tx);
-    tokio::spawn(handle_stream(addr, stream, ev_rx, out.clone(), ctx.clone()));
+    tokio::spawn(handle_stream(
+        addr,
+        stream,
+        ev_rx,
+        queue.clone(),
+        ctx.clone(),
+    ));
 }
 
 /// One proxied stream: connect the target, REPLY, then pump.
@@ -607,7 +630,7 @@ async fn handle_stream(
     addr: ProxyAddr,
     stream: StreamId,
     events: StreamEvents,
-    out: mpsc::Sender<OutFrame>,
+    queue: TunnelQueue,
     ctx: StreamCtx,
 ) {
     let target = format!("{}:{}", addr.host.to_display(), addr.port);
@@ -628,26 +651,28 @@ async fn handle_stream(
                 "{} stream {stream} connect {target} failed: {e}",
                 ctx.subject
             );
-            let _ = out
-                .send(OutFrame::new(FrameKind::Reply, stream, vec![REPLY_REFUSED]))
+            let _ = queue
+                .send_control(OutFrame::new(FrameKind::Reply, stream, vec![REPLY_REFUSED]))
                 .await;
             ctx.registry.lock().unwrap().remove(&stream);
+            queue.remove_stream(stream);
             return;
         },
     };
     let _ = sock.set_nodelay(true);
-    if out
-        .send(OutFrame::new(FrameKind::Reply, stream, vec![REPLY_OK]))
+    if queue
+        .send_control(OutFrame::new(FrameKind::Reply, stream, vec![REPLY_OK]))
         .await
         .is_err()
     {
         ctx.registry.lock().unwrap().remove(&stream);
+        queue.remove_stream(stream);
         return;
     }
     ctx.stats.sessions.fetch_add(1, Ordering::Relaxed);
     info!("{} stream {stream} -> {target}", ctx.subject);
 
-    let outcome = tunnel::pump_stream(sock, stream, events, out, ctx.pool).await;
+    let outcome = tunnel::pump_stream(sock, stream, events, queue.clone(), ctx.pool).await;
     // `local` is the target stream here, so `up` is target->client.
     ctx.stats
         .bytes_to_clients
@@ -662,6 +687,11 @@ async fn handle_stream(
         started,
     );
     ctx.registry.lock().unwrap().remove(&stream);
+    if outcome.end.is_graceful() {
+        queue.finish_stream(stream);
+    } else {
+        queue.remove_stream(stream);
+    }
 }
 
 #[cfg(test)]

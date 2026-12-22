@@ -4,14 +4,21 @@
 //! ```text
 //! message = [kind u8][stream_id varint][payload...]
 //!
-//! OPEN  c->s  payload = ProxyAddr encoding   open a new stream
-//! REPLY s->c  payload = [status u8]          open verdict (STATUS_*)
-//! DATA  both    payload = stream bytes (non-empty)
-//! EOF   both    half-close: forwards a TCP write-side shutdown
-//! CLOSE both    abortive teardown: forwards a TCP reset
-//! PING  both    tunnel keepalive request, stream id 0, empty payload
-//! PONG  both    tunnel keepalive reply, stream id 0, empty payload
+//! OPEN   c->s  payload = ProxyAddr encoding   open a new stream
+//! REPLY  s->c  payload = [status u8]          open verdict (STATUS_*)
+//! DATA   both  payload = stream bytes (non-empty)
+//! EOF    both  half-close: forwards a TCP write-side shutdown
+//! CLOSE  both  abortive teardown: forwards a TCP reset
+//! WINDOW both  payload = varint credit increment (see [`INITIAL_WINDOW`])
+//! PING   both  tunnel keepalive request, stream id 0, empty payload
+//! PONG   both  tunnel keepalive reply, stream id 0, empty payload
 //! ```
+//!
+//! Per-stream flow control: each endpoint starts every stream with
+//! [`INITIAL_WINDOW`] bytes of receive credit in both directions, spends
+//! credit as DATA is queued, and sends WINDOW increments as its pump
+//! consumes bytes out of the inbound mailbox. OPEN/REPLY payloads stay
+//! unchanged because the initial window is a shared constant.
 //!
 //! Only the client opens streams, so a single per-tunnel counter suffices
 //! for stream ids (no odd/even split). `EOF`/`CLOSE` exist because the
@@ -40,6 +47,17 @@ pub const HEADER_MAX: usize = 1 + 5;
 /// Real streams are allocated from 1 upwards.
 pub const CONTROL_STREAM: StreamId = 0;
 
+/// Initial per-stream receive credit (bytes), identical in both directions
+/// and implied at OPEN/REPLY time. Must stay below the inbound mailbox
+/// abort budget (`tunnel::STREAM_QUEUE_MAX`) so a peer that honours the
+/// advertised window never trips the hostile-peer abort.
+pub const INITIAL_WINDOW: u32 = 256 * 1024;
+
+/// Maximum bytes a compliant peer may hold as unspent credit: WINDOW
+/// increments only replace consumed credit, so the credit can never climb
+/// back above the initial window.
+pub const MAX_STREAM_CREDIT: u32 = INITIAL_WINDOW;
+
 /// Mux frame kind; the first byte of every frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {
@@ -57,6 +75,8 @@ pub enum FrameKind {
     Ping,
     /// Tunnel keepalive reply (stream id [`CONTROL_STREAM`], no payload).
     Pong,
+    /// Stream receive-credit increment (both directions, varint payload).
+    Window,
 }
 
 impl FrameKind {
@@ -67,6 +87,7 @@ impl FrameKind {
     const PING: u8 = 0x05;
     const PONG: u8 = 0x06;
     const REPLY: u8 = 0x01;
+    const WINDOW: u8 = 0x07;
 
     fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -77,6 +98,7 @@ impl FrameKind {
             Self::CLOSE => Some(Self::Close),
             Self::PING => Some(Self::Ping),
             Self::PONG => Some(Self::Pong),
+            Self::WINDOW => Some(Self::Window),
             _ => None,
         }
     }
@@ -92,6 +114,7 @@ impl FrameKind {
             Self::Close => Self::CLOSE,
             Self::Ping => Self::PING,
             Self::Pong => Self::PONG,
+            Self::Window => Self::WINDOW,
         }
     }
 }
@@ -108,6 +131,10 @@ pub enum MuxError {
     /// Unknown frame kind byte.
     #[error("unknown mux frame kind {0:#04x}")]
     UnknownKind(u8),
+    /// WINDOW payload is not a single positive varint within the credit
+    /// ceiling.
+    #[error("malformed window credit")]
+    MalformedWindow,
 }
 
 /// An encoded frame header (kind + varint stream id), stack-allocated for
@@ -148,6 +175,31 @@ pub fn parse_frame(msg: &[u8]) -> Result<(FrameKind, StreamId, &[u8]), MuxError>
     let kind = FrameKind::from_u8(kind).ok_or(MuxError::UnknownKind(kind))?;
     let (stream, n) = decode_varint(rest).ok_or(MuxError::TruncatedStreamId)?;
     Ok((kind, stream, &rest[n..]))
+}
+
+/// Encodes a WINDOW payload: the credit increment as a single varint.
+#[must_use]
+pub fn encode_window(credit: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(5);
+    let mut buf = [0u8; 5];
+    let n = encode_varint(credit, &mut buf);
+    payload.extend_from_slice(&buf[..n]);
+    payload
+}
+
+/// Decodes a WINDOW payload: exactly one positive varint no larger than
+/// [`MAX_STREAM_CREDIT`]. Anything else is a protocol error.
+///
+/// # Errors
+///
+/// [`MuxError::MalformedWindow`] for truncated, trailing, zero or
+/// over-ceiling credit.
+pub fn decode_window(payload: &[u8]) -> Result<u32, MuxError> {
+    let (credit, n) = decode_varint(payload).ok_or(MuxError::MalformedWindow)?;
+    if n != payload.len() || credit == 0 || credit > MAX_STREAM_CREDIT {
+        return Err(MuxError::MalformedWindow);
+    }
+    Ok(credit)
 }
 
 /// LEB128 varint: 7 bits per byte, MSB set on all but the last. Returns the
@@ -250,6 +302,8 @@ mod tests {
             (FrameKind::Close, u32::MAX),
             (FrameKind::Ping, CONTROL_STREAM),
             (FrameKind::Pong, CONTROL_STREAM),
+            (FrameKind::Window, 1),
+            (FrameKind::Window, 128),
             (FrameKind::Ping, 9),
         ] {
             let hdr = FrameHeader::new(kind, stream);
@@ -277,6 +331,29 @@ mod tests {
         assert_eq!(parse_frame(&[0x02]), Err(MuxError::TruncatedStreamId));
         assert_eq!(parse_frame(&[0x02, 0x80]), Err(MuxError::TruncatedStreamId));
         assert_eq!(parse_frame(&[0x7f, 0x01]), Err(MuxError::UnknownKind(0x7f)));
+    }
+
+    #[test]
+    fn window_credit_roundtrip_and_malformed() {
+        for credit in [1, 127, 128, 4096, INITIAL_WINDOW] {
+            let payload = encode_window(credit);
+            assert_eq!(decode_window(&payload), Ok(credit), "credit={credit}");
+        }
+        // Empty, truncated, trailing byte, zero and over-ceiling credit are
+        // all protocol errors.
+        assert_eq!(decode_window(&[]), Err(MuxError::MalformedWindow));
+        assert_eq!(decode_window(&[0x80]), Err(MuxError::MalformedWindow));
+        let mut trailing = encode_window(1024);
+        trailing.push(0);
+        assert_eq!(decode_window(&trailing), Err(MuxError::MalformedWindow));
+        assert_eq!(
+            decode_window(&encode_window(0)),
+            Err(MuxError::MalformedWindow)
+        );
+        assert_eq!(
+            decode_window(&encode_window(MAX_STREAM_CREDIT + 1)),
+            Err(MuxError::MalformedWindow)
+        );
     }
 
     #[test]
