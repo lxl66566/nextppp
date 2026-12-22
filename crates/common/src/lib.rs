@@ -9,6 +9,7 @@
 pub mod addr;
 pub mod config;
 pub mod dns;
+pub mod endpoint;
 pub mod fmt;
 pub mod link;
 pub mod listen;
@@ -23,5 +24,6 @@ pub use config::{
     BondClientSection, ClientConfig, ConfigError, CongestionControl, ObfuscationConfig,
     ServerConfig, SocketConfig,
 };
+pub use endpoint::Endpoint;
 pub use fmt::{fmt_bytes, fmt_duration};
 pub use proto::{STATUS_OK, STATUS_REFUSED};

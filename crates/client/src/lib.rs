@@ -24,7 +24,6 @@ use std::{
 
 use anyhow::Context;
 use nextppp_common::{
-    addr::Host,
     config::{ClientConfig, SocketConfig},
     pump::{accept_exhausted, accept_routine, log_accept_exhausted},
     shutdown,
@@ -33,9 +32,11 @@ use nextppp_core::ObfuscationKey;
 use spdlog::prelude::*;
 
 pub mod bond;
+pub mod endpoint;
 pub mod pool;
 pub mod socks5;
 
+use endpoint::EndpointPool;
 use pool::{Pool, PoolParams, TunnelDialer};
 
 /// Heartbeat interval for the health/stats log line.
@@ -47,23 +48,20 @@ const SHUTDOWN_POLL: Duration = Duration::from_millis(200);
 /// Bonded-tunnel runtime parameters (bandwidth inbound).
 #[derive(Debug, Clone)]
 pub struct BondParams {
-    /// Link sessions per bonded tunnel; links dial the server's regular
-    /// address and declare themselves in the handshake.
+    /// Link sessions per bonded tunnel; links dial the shared server
+    /// endpoint pool and declare themselves in the handshake.
     pub links: u32,
     /// Bonded tunnels kept hot by the pool.
     pub pool_size: u32,
     /// Streams a bonded tunnel may carry before another is preferred.
     pub max_streams: u32,
-    /// Endpoint string for dial-failure messages.
-    pub target: String,
 }
 
 /// Immutable runtime parameters derived from the configuration.
 pub struct ClientRuntime {
-    /// Remote nextppp server endpoint, parsed once at startup (per-CONNECT
-    /// re-parsing cost a lowercase alloc and a split every time).
-    pub server_host: Host,
-    pub server_port: u16,
+    /// Remote server endpoint pool shared by plain tunnels and bond links,
+    /// with per-endpoint failure backoff.
+    pub endpoints: Arc<EndpointPool>,
     /// Obfuscation parameters shared with the server, shared across tunnels.
     pub server_key: Arc<ObfuscationKey>,
     /// Connect + handshake timeout toward the server.
@@ -80,7 +78,7 @@ pub struct ClientRuntime {
     pub max_streams: u32,
     /// Bonded-tunnel parameters; `None` disables the bond inbound.
     pub bond: Option<BondParams>,
-    /// Server-address DNS cache: without it every pool dial re-resolves the
+    /// Server-domain DNS cache: without it every pool dial re-resolves the
     /// server domain on its own resolver thread.
     pub dns: Arc<nextppp_common::dns::DnsCache>,
 }
@@ -103,17 +101,19 @@ impl ClientRuntime {
         if cfg.socket.congestion.is_some() {
             warn!("socket.congestion is Linux-only; ignoring it");
         }
-        let (server_host, server_port) = parse_host_port(&cfg.server.address)
-            .with_context(|| format!("invalid server address {:?}", cfg.server.address))?;
+        let endpoints = cfg
+            .server
+            .resolve_endpoints()
+            .map_err(anyhow::Error::msg)
+            .context("server endpoints")?;
+        let endpoints = Arc::new(EndpointPool::new(endpoints).context("server endpoints")?);
         let bond = cfg.bond.as_ref().map(|bond| BondParams {
             links: bond.links,
             pool_size: bond.pool_size,
             max_streams: bond.max_streams.max(1),
-            target: cfg.server.address.clone(),
         });
         Ok(Self {
-            server_host,
-            server_port,
+            endpoints,
             server_key: Arc::new(key),
             connect_timeout: Duration::from_secs(cfg.server.connect_timeout),
             connect_retries: cfg.server.connect_retries,
@@ -125,44 +125,6 @@ impl ClientRuntime {
             dns: Arc::new(nextppp_common::dns::DnsCache::new()),
         })
     }
-}
-
-/// Splits `host:port`, accepting domain names, `[v6]:port` and literal IPs.
-///
-/// # Errors
-///
-/// Missing port / non-numeric port / malformed or unbracketed IPv6.
-pub fn parse_host_port(s: &str) -> anyhow::Result<(Host, u16)> {
-    if let Ok(sa) = s.parse::<std::net::SocketAddr>() {
-        return Ok((Host::Ip(sa.ip()), sa.port()));
-    }
-    let (host, port) = s
-        .rsplit_once(':')
-        .with_context(|| format!("missing port in {s:?}"))?;
-    let port: u16 = port.parse().with_context(|| format!("bad port {port:?}"))?;
-    let host = if let Some(inner) = host.strip_prefix('[') {
-        inner
-            .strip_suffix(']')
-            .with_context(|| format!("unmatched '[' in {s:?}"))?
-    } else {
-        // An unbracketed remainder that still contains ':' is a bare IPv6
-        // address; parsing it as a domain would only fail later at DNS time
-        // with an opaque error.
-        if host.contains(':') {
-            anyhow::bail!("bare IPv6 address {s:?} must use the [addr]:port form");
-        }
-        host
-    };
-    if host.is_empty() {
-        anyhow::bail!("empty host in {s:?}");
-    }
-    let h = match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => Host::Ip(ip),
-        // Original case preserved: DNS lookups are case-insensitive, and
-        // mutating the configured address would surprise log diffs.
-        Err(_) => Host::Domain(host.to_owned()),
-    };
-    Ok((h, port))
 }
 
 /// Lifetime counters backing the heartbeat log (the client-side mirror
@@ -236,7 +198,6 @@ pub fn serve(
         let pool = Pool::new(&rt, pool::PlainDialer, PoolParams {
             pool_size: rt.pool_size,
             max_streams: rt.max_streams,
-            target: format!("{}:{}", rt.server_host.to_display(), rt.server_port),
         });
         if let Some(bond) = bond_listener {
             bond.set_nonblocking(true)
@@ -248,7 +209,6 @@ pub fn serve(
             let bond_pool = Pool::new(&rt, bond::BondDialer, PoolParams {
                 pool_size: params.pool_size,
                 max_streams: params.max_streams,
-                target: params.target.clone(),
             });
             tokio::spawn(accept_inbound(
                 bond,
@@ -334,38 +294,5 @@ struct ActiveGuard(Arc<ClientStats>);
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_host_port_forms() {
-        let (Host::Ip(ip), 80) = parse_host_port("1.2.3.4:80").unwrap() else {
-            panic!("v4 literal")
-        };
-        assert_eq!(ip.to_string(), "1.2.3.4");
-        let (Host::Ip(ip), 443) = parse_host_port("[2001:db8::1]:443").unwrap() else {
-            panic!("bracketed v6")
-        };
-        assert_eq!(ip.to_string(), "2001:db8::1");
-        let (Host::Domain(d), 8080) = parse_host_port("Example.COM:8080").unwrap() else {
-            panic!("domain")
-        };
-        // Case is preserved end to end (DNS is case-insensitive).
-        assert_eq!(d, "Example.COM");
-    }
-
-    #[test]
-    fn parse_host_port_rejects_bad_forms() {
-        // Bare IPv6 used to parse as the garbage domain "2001:db8:" + port 1.
-        assert!(parse_host_port("2001:db8::1").is_err());
-        assert!(parse_host_port("2001:db8::1:8080").is_err());
-        assert!(parse_host_port("[2001:db8::1").is_err());
-        assert!(parse_host_port("example.com").is_err());
-        assert!(parse_host_port("example.com:http").is_err());
-        assert!(parse_host_port(":80").is_err());
     }
 }

@@ -104,10 +104,14 @@ impl TunnelDialer for BondDialer {
             if refused {
                 anyhow::bail!(
                     "server {} refused bond links (enable bond_enabled on the server)",
-                    bond.target
+                    rt.endpoints.summary()
                 );
             }
-            anyhow::bail!("all {} bond links failed to {}", bond.links, bond.target);
+            anyhow::bail!(
+                "all {} bond links failed to {}",
+                bond.links,
+                rt.endpoints.summary()
+            );
         }
         // The aggregator registers links with `Control::links` only
         // eventually: wait until every freshly added link is visible
@@ -129,14 +133,14 @@ impl TunnelDialer for BondDialer {
                 control.terminate();
                 return Err(anyhow::anyhow!(
                     "bond channel connect to {}: {e}",
-                    bond.target
+                    rt.endpoints.summary()
                 ));
             },
             Err(_) => {
                 control.terminate();
                 return Err(anyhow::anyhow!(
                     "bond channel connect timeout to {}",
-                    bond.target
+                    rt.endpoints.summary()
                 ));
             },
         };
@@ -214,20 +218,13 @@ fn tunnel_link_control(tunnel: &Arc<Tunnel>) -> Option<AggControl> {
     ctx.as_ref()?.downcast_ref::<AggControl>().cloned()
 }
 
-/// Dials one nextppp link session to the server (same address as plain
-/// tunnels; the link role is declared in the handshake).
+/// Dials one nextppp link session through the shared endpoint pool (the
+/// link role is declared in the handshake).
 async fn dial_link(rt: &Arc<ClientRuntime>) -> anyhow::Result<(LinkRead, LinkWrite, String)> {
     // Per-link whole-dial-phase cap; each attempt keeps a full
     // `connect_timeout` budget (see `PlainDialer::dial`).
     let deadline = Instant::now() + rt.connect_timeout * (rt.connect_retries + 1);
-    let (session, io) = dial_endpoint(
-        rt,
-        &rt.server_host,
-        rt.server_port,
-        deadline,
-        SessionRole::BondLink,
-    )
-    .await?;
+    let (session, io) = dial_endpoint(rt, deadline, SessionRole::BondLink).await?;
     let tag = io
         .peer_addr()
         .map_or_else(|_| String::from("?"), |a| a.to_string());

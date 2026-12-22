@@ -4,10 +4,10 @@ description: 0-RTT tunnel reconnect with a session ticket, plus resume of stream
 status: open
 priority: 1
 type: task
-deps: [tunnel-app-heartbeat]
+deps: [tunnel-app-heartbeat, mux-flow-control-fair-queue]
 tags: [feat, protocol]
 created_at: 2026-12-22T08:36:25.0109733Z
-updated_at: 2026-12-22T08:36:25.0109733Z
+updated_at: 2026-12-22T14:09:44.190340056Z
 ---
 ## Current state
 
@@ -22,3 +22,8 @@ to retry. Connection IP changes (Wi-Fi -> LTE) kill the 4-tuple outright.
 - on tunnel loss, re-open the affected streams on a fresh tunnel and replay the unacknowledged
   tail (needs the acknowledgement/credit state from `mux-flow-control-fair-queue`)
 - tests: ticket reuse survives a killed tunnel; resumed tunnel carries a stream end to end
+
+## Triage vs v0.3.0-alpha.1 (split: 7a extracted, 7b/7c deferred)
+7a: socket-level full handshake is A2-split into send/confirm, but pool dials call the combined handshake_client, so the first OPEN cannot ride the flight. Extracted to tunnel-open-pipelining.
+7b: session ticket resumption only if benchmark shows handshake RTT/bytes material; must preserve printable/NOP camouflage and canary binding.
+7c: transparent stream resume needs mux seq/ack/credit, server target retention + replay buffer + grace timeout, stable stream ids; write a design note first and settle the product tradeoff (server resource retention vs fail-fast streams). Deferred.

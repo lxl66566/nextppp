@@ -4,12 +4,14 @@
 //! except the deployment secrets (`protocol_key`/`transport_key`), which
 //! every real deployment must change.
 
-use std::{fs, num::NonZeroU32, path::Path};
+use std::{collections::HashSet, fs, num::NonZeroU32, path::Path};
 
 use nextppp_core::{Method, ObfuscationKey};
 use serde::Deserialize;
 use spdlog::prelude::*;
 use thiserror::Error;
+
+use crate::endpoint::{Endpoint, parse_endpoint_spec};
 
 /// Errors while loading or validating a configuration file.
 #[derive(Debug, Error)]
@@ -339,16 +341,24 @@ impl Default for BondClientSection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSection {
-    /// Server address (`host:port`); serves both plain tunnels and bond
-    /// links.
+    /// Single server endpoint (`host:port` or inclusive `host:start-end`
+    /// port range); serves both plain tunnels and bond links. Mutually
+    /// exclusive with `endpoints`.
+    #[serde(default)]
     pub address: String,
+    /// Explicit endpoint list; each entry is `host:port` or inclusive
+    /// `host:start-end`. Mutually exclusive with `address`. Duplicates
+    /// (including overlaps from port ranges) are rejected.
+    #[serde(default)]
+    pub endpoints: Vec<String>,
     /// Connect + handshake timeout in seconds.
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout: u64,
     /// Extra connect attempts after the first one fails with a routine
     /// transport error (RST/timeout). 80% RST links nearly double their
     /// success rate per retry (`1-(1-p)^n`); the tradeoff is a more visible
-    /// connect-attempt cadence to a censor, so this is opt-in.
+    /// connect-attempt cadence to a censor, so this is opt-in. Each attempt
+    /// rotates to another endpoint when one is available.
     #[serde(default = "default_connect_retries")]
     pub connect_retries: u32,
     /// Mux tunnel pool. Streams from many SOCKS CONNECTs share a few
@@ -358,6 +368,44 @@ pub struct ServerSection {
     /// Obfuscation parameters, must match the server.
     #[serde(default)]
     pub obfuscation: ObfuscationConfig,
+}
+
+impl ServerSection {
+    /// Parses and validates the configured remote endpoint set.
+    ///
+    /// # Errors
+    ///
+    /// Missing or conflicting `address`/`endpoints`, malformed entries or
+    /// duplicates (including overlaps from port ranges).
+    pub fn resolve_endpoints(&self) -> Result<Vec<Endpoint>, String> {
+        let specs: Vec<&str> = match (self.address.is_empty(), self.endpoints.is_empty()) {
+            (true, true) => {
+                return Err(String::from(
+                    "server.address or server.endpoints must be set",
+                ));
+            },
+            (false, false) => {
+                return Err(String::from(
+                    "set either server.address or server.endpoints, not both",
+                ));
+            },
+            (false, true) => vec![self.address.as_str()],
+            (true, false) => self.endpoints.iter().map(String::as_str).collect(),
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for spec in specs {
+            let parsed =
+                parse_endpoint_spec(spec).map_err(|e| format!("server endpoint {spec:?}: {e}"))?;
+            for endpoint in parsed {
+                if !seen.insert(endpoint.clone()) {
+                    return Err(format!("duplicate server endpoint {endpoint}"));
+                }
+                out.push(endpoint);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Mux tunnel pool section of the client configuration.
@@ -467,6 +515,9 @@ impl ClientConfig {
         {
             return Err(validate(&path_str, String::from("bond.links must be >= 1")));
         }
+        cfg.server
+            .resolve_endpoints()
+            .map_err(|e| validate(&path_str, e))?;
         Ok(cfg)
     }
 }
@@ -610,5 +661,85 @@ mod tests {
         let text = r#"{ "listen": "x", "server": {"address": "y"}, "rulesss": [] }"#;
         let res: Result<ClientConfig, _> = json5::from_str(text);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn server_address_range_resolves_to_endpoints() {
+        let cfg: ClientConfig = json5::from_str(
+            r#"{
+                "listen": "127.0.0.1:1080",
+                "server": { "address": "example.com:6666-6667" },
+            }"#,
+        )
+        .unwrap();
+        let endpoints = cfg.server.resolve_endpoints().unwrap();
+        assert_eq!(
+            endpoints
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["example.com:6666", "example.com:6667"]
+        );
+    }
+
+    #[test]
+    fn server_endpoints_list_expands_ranges() {
+        let cfg: ClientConfig = json5::from_str(
+            r#"{
+                "listen": "127.0.0.1:1080",
+                "server": {
+                    "endpoints": ["a.example:1-2", "b.example:3"],
+                },
+            }"#,
+        )
+        .unwrap();
+        let endpoints = cfg.server.resolve_endpoints().unwrap();
+        assert_eq!(
+            endpoints
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["a.example:1", "a.example:2", "b.example:3"]
+        );
+    }
+
+    #[test]
+    fn server_endpoint_validation() {
+        let resolve = |server: &str| {
+            let text = format!(r#"{{ "listen": "127.0.0.1:1080", "server": {server} }}"#);
+            let cfg: ClientConfig = json5::from_str(&text).unwrap();
+            cfg.server.resolve_endpoints().unwrap_err()
+        };
+        assert!(resolve("{}").contains("must be set"));
+        assert!(resolve(r#"{"address": "a:1", "endpoints": ["b:2"]}"#).contains("not both"));
+        assert!(resolve(r#"{"endpoints": ["a:1", "a:1"]}"#).contains("duplicate"));
+        assert!(resolve(r#"{"endpoints": ["a:1-2", "a:2"]}"#).contains("duplicate"));
+        assert!(resolve(r#"{"endpoints": ["example.com"]}"#).contains("missing port"));
+        assert!(resolve(r#"{"address": "example.com:5-1"}"#).contains("exceeds"));
+        assert!(resolve(r#"{"address": "example.com:0"}"#).contains("1..=65535"));
+    }
+
+    #[test]
+    fn client_config_load_rejects_malformed_endpoint() {
+        use std::{
+            env, fs,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = env::temp_dir().join(format!(
+            "nextppp-config-test-{}-{}.jsonc",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let text = r#"{
+            "listen": "127.0.0.1:1080",
+            "server": { "endpoints": ["example.com:7000-6000"] },
+        }"#;
+        fs::write(&path, text).unwrap();
+        let err = ClientConfig::load(&path).unwrap_err().to_string();
+        let _ = fs::remove_file(&path);
+        assert!(err.contains("server endpoint"), "{err}");
+        assert!(err.contains("exceeds"), "{err}");
     }
 }

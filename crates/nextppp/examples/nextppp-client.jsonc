@@ -34,11 +34,24 @@
 
   // Remote nextppp server.
   "server": {
+    // Single endpoint (`host:port`) or an inclusive port range on one
+    // host (`host:start-end`). Mutually exclusive with `endpoints`.
     "address": "your.server.example:6666",
+    // Multi-endpoint failover and port hopping: each entry is `host:port`
+    // or inclusive `host:start-end`; duplicates (including range overlaps)
+    // are rejected. Routine dial failures (RST/timeout/refusal) put the
+    // endpoint into exponential backoff and the next attempt rotates to
+    // another endpoint. Each dial still connects to one endpoint, so the
+    // wire protocol is unchanged.
+    // "endpoints": [
+    //     "your.server.example:6666-6670",
+    //     "backup.server.example:6666",
+    // ],
     // "connect_timeout": 10,
     // Extra connect attempts after a routine transport failure
     // (RST/timeout). Raises the success rate on RST-bombed links
-    // (1-(1-p)^n), at the cost of a more visible connect cadence.
+    // (1-(1-p)^n), at the cost of a more visible connect cadence. Each
+    // attempt rotates to another healthy endpoint when available.
     // "connect_retries": 1,
     // Mux tunnel pool: many SOCKS CONNECTs share a few long-lived
     // tunnels, cutting per-connect cost to ~0 RTT and keeping the

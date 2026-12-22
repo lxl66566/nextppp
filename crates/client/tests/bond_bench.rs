@@ -142,6 +142,7 @@ fn start_bond_client(server: SocketAddr, links: u32) -> (SocketAddr, SocketAddr)
         socket: SocketConfig::default(),
         server: ServerSection {
             address: server.to_string(),
+            endpoints: Vec::new(),
             connect_timeout: 5,
             connect_retries: 1,
             mux: MuxSection {

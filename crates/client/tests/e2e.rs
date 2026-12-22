@@ -114,6 +114,25 @@ fn start_client_with(server: SocketAddr, connect_retries: u32, pool_size: u32) -
     start_client_full(server, 5, connect_retries, pool_size, 64)
 }
 
+/// Launches a client with the given server section on a fresh plain inbound.
+fn spawn_client(server: ServerSection) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = ClientConfig {
+        listen: addr.to_string(),
+        bond: None,
+        password: None,
+        max_connections: None,
+        socket: SocketConfig::default(),
+        server,
+    };
+    let rt = Arc::new(ClientRuntime::from_config(&cfg).unwrap());
+    thread::spawn(move || {
+        nextppp_client::serve(listener, None, rt).unwrap();
+    });
+    addr
+}
+
 /// Full-fidelity client harness: explicit `connect_timeout`, retry count,
 /// pool size and per-tunnel stream cap (saturation tests need them).
 fn start_client_full(
@@ -123,31 +142,18 @@ fn start_client_full(
     pool_size: u32,
     max_streams: u32,
 ) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let cfg = ClientConfig {
-        listen: addr.to_string(),
-        bond: None,
-        password: None,
-        max_connections: None,
-        socket: SocketConfig::default(),
-        server: ServerSection {
-            address: server.to_string(),
-            connect_timeout,
-            connect_retries,
-            mux: MuxSection {
-                enabled: true,
-                pool_size,
-                max_streams,
-            },
-            obfuscation: ObfuscationConfig::default(),
+    spawn_client(ServerSection {
+        address: server.to_string(),
+        endpoints: Vec::new(),
+        connect_timeout,
+        connect_retries,
+        mux: MuxSection {
+            enabled: true,
+            pool_size,
+            max_streams,
         },
-    };
-    let rt = Arc::new(ClientRuntime::from_config(&cfg).unwrap());
-    thread::spawn(move || {
-        nextppp_client::serve(listener, None, rt).unwrap();
-    });
-    addr
+        obfuscation: ObfuscationConfig::default(),
+    })
 }
 
 /// Waits until `cond` holds, panicking after a generous timeout.
@@ -563,6 +569,7 @@ fn start_bond_client(server: SocketAddr) -> (SocketAddr, SocketAddr) {
         socket: SocketConfig::default(),
         server: ServerSection {
             address: server.to_string(),
+            endpoints: Vec::new(),
             connect_timeout: 5,
             connect_retries: 1,
             mux: MuxSection {
@@ -660,6 +667,28 @@ fn bond_links_refused_by_disabled_server() {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn endpoint_failover_skips_dead_endpoint() {
+    let echo = start_echo();
+    let server = start_server();
+    let dead = closed_port();
+    let client = spawn_client(ServerSection {
+        address: String::new(),
+        endpoints: vec![dead.to_string(), server.to_string()],
+        connect_timeout: 5,
+        connect_retries: 1,
+        mux: MuxSection {
+            enabled: true,
+            pool_size: 1,
+            max_streams: 64,
+        },
+        obfuscation: ObfuscationConfig::default(),
+    });
+
+    let mut s = socks5_connect(client, &Host::Ip("127.0.0.1".parse().unwrap()), echo.port());
+    echo_roundtrip(&mut s, b"second endpoint wins");
+}
 
 #[test]
 fn socks5_tunnel_roundtrip_ipv4_and_domain() {

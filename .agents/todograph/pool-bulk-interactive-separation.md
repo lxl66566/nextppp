@@ -7,7 +7,7 @@ type: task
 deps: [mux-flow-control-fair-queue]
 tags: [perf, client]
 created_at: 2026-12-22T08:36:24.9009226Z
-updated_at: 2026-12-22T08:36:24.9009226Z
+updated_at: 2026-12-22T14:09:44.187076771Z
 ---
 ## Current state
 
@@ -22,3 +22,6 @@ least-loaded in bytes, and cap bulk streams per tunnel. Alternatively (cheaper) 
 one tunnel exclusively for low-volume streams.
 
 `lossy-scenario-benchmark` must show interactive p95 latency independent of bulk throughput.
+
+## Triage vs v0.3.0-alpha.1 (rewrite: mostly superseded)
+The bond.listen / listen split gives explicit lane separation at config level; front-end rules route bulk to bond. Cancel the automatic behavior classification / SOCKS hint idea (no standard hint, client is ruleless by design). Remaining slice is measurement and docs: rely on fair-queue + in-flight-byte Pool::pick inside each pool, add lossy-scenario-benchmark acceptance (interactive p95 on default pool unchanged while bulk runs on default vs bond), document sing-box two-outbound route recipe. Any extra plain inbound/pool reservation needs benchmark evidence and an owner decision.

@@ -39,7 +39,8 @@ use std::{
 
 use anyhow::Context;
 use nextppp_common::{
-    addr::{Host, ProxyAddr},
+    Endpoint,
+    addr::ProxyAddr,
     fmt_duration,
     mux::{FrameKind, REPLY_OK, StreamId},
     pump,
@@ -102,8 +103,6 @@ pub struct PoolParams {
     pub pool_size: u32,
     /// Streams a tunnel may carry before another is preferred.
     pub max_streams: u32,
-    /// Server endpoint shown in dial-failure messages.
-    pub target: String,
 }
 
 /// Produces the carrier of one mux tunnel; the pool owns the lifecycle
@@ -259,7 +258,7 @@ impl<D: TunnelDialer> Pool<D> {
                 if remaining.is_zero() {
                     anyhow::bail!(
                         "no pool tunnel to {} within {}",
-                        self.params.target,
+                        self.rt.endpoints.summary(),
                         fmt_duration(self.rt.connect_timeout),
                     );
                 }
@@ -525,56 +524,57 @@ impl Drop for Stream {
 }
 
 /// Dials one tunnel with `connect_retries` attempts on routine transport
-/// failures (each attempt a fresh TCP connection; DNS hits the cache). The
-/// whole dial phase is capped at `connect_timeout * (connect_retries + 1)`
-/// so the dialing task and its slot are never pinned indefinitely; each
-/// attempt still carries a full `connect_timeout` budget of its own (see
-/// [`Pool::open_stream`] on per-phase budgets).
+/// failures (each attempt a fresh TCP connection to a rotated endpoint;
+/// DNS hits the per-domain cache). The whole dial phase is capped at
+/// `connect_timeout * (connect_retries + 1)` so the dialing task and its
+/// slot are never pinned indefinitely; each attempt still carries a full
+/// `connect_timeout` budget of its own (see [`Pool::open_stream`] on
+/// per-phase budgets).
 async fn dial(rt: &Arc<ClientRuntime>) -> anyhow::Result<(Session, TcpStream)> {
-    let host = rt.server_host.clone();
-    let port = rt.server_port;
     let deadline = Instant::now() + rt.connect_timeout * (rt.connect_retries + 1);
-    dial_endpoint(rt, &host, port, deadline, SessionRole::MuxTunnel).await
+    dial_endpoint(rt, deadline, SessionRole::MuxTunnel).await
 }
 
-/// Shared dial body: retries routine failures toward the server under one
-/// whole-phase `deadline`, requesting `role` in the handshake (plain mux
-/// tunnel or bond link; the server answers the role in its echo).
+/// Shared dial body: retries routine failures toward the shared endpoint
+/// pool under one whole-phase `deadline`, requesting `role` in the
+/// handshake (plain mux tunnel or bond link; the server answers the role
+/// in its echo).
 pub(crate) async fn dial_endpoint(
     rt: &Arc<ClientRuntime>,
-    host: &Host,
-    port: u16,
     deadline: Instant,
     role: SessionRole,
 ) -> anyhow::Result<(Session, TcpStream)> {
     let rt = Arc::clone(rt);
-    let host = host.clone();
-    tokio::task::spawn_blocking(move || dial_sync(&rt, &host, port, deadline, role))
+    tokio::task::spawn_blocking(move || dial_sync(&rt, deadline, role))
         .await
         .context("dial task join")?
 }
 
 fn dial_sync(
     rt: &ClientRuntime,
-    host: &Host,
-    port: u16,
     deadline: Instant,
     role: SessionRole,
 ) -> anyhow::Result<(Session, TcpStream)> {
     let mut attempt = 0u32;
     let mut last: Option<anyhow::Error> = None;
     while Instant::now() < deadline {
-        match dial_once(rt, host, port, deadline, role) {
-            Ok(v) => return Ok(v),
+        let endpoint = rt.endpoints.select(Instant::now());
+        match dial_once(rt, &endpoint, deadline, role) {
+            Ok(v) => {
+                rt.endpoints.record_success(&endpoint);
+                return Ok(v);
+            },
             Err(e) => {
-                if attempt >= rt.connect_retries || !retryable(&e) {
+                let routine = retryable(&e);
+                if routine {
+                    rt.endpoints.record_failure(&endpoint, Instant::now());
+                }
+                if attempt >= rt.connect_retries || !routine {
                     return Err(e);
                 }
                 attempt += 1;
                 debug!(
-                    "tunnel dial to {}:{} failed ({e:#}); retry {attempt}/{}",
-                    host.to_display(),
-                    port,
+                    "tunnel dial to {endpoint} failed ({e:#}); retry {attempt}/{}",
                     rt.connect_retries,
                 );
                 last = Some(e);
@@ -582,14 +582,25 @@ fn dial_sync(
         }
     }
     // The deadline passed before another attempt fits.
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("dial deadline exceeded")))
-        .context("dial deadline exceeded")
+    Err(last.unwrap_or_else(|| {
+        anyhow::anyhow!("dial deadline exceeded for {}", rt.endpoints.summary())
+    }))
+    .context("dial deadline exceeded")
 }
 
 fn dial_once(
     rt: &ClientRuntime,
-    host: &Host,
-    port: u16,
+    endpoint: &Endpoint,
+    deadline: Instant,
+    role: SessionRole,
+) -> anyhow::Result<(Session, TcpStream)> {
+    dial_once_inner(rt, endpoint, deadline, role)
+        .with_context(|| format!("dial endpoint {endpoint}"))
+}
+
+fn dial_once_inner(
+    rt: &ClientRuntime,
+    endpoint: &Endpoint,
     deadline: Instant,
     role: SessionRole,
 ) -> anyhow::Result<(Session, TcpStream)> {
@@ -606,8 +617,9 @@ fn dial_once(
     // clamp bounds the whole dial phase.
     let budget = remaining.min(rt.connect_timeout);
     let started = Instant::now();
-    let stream = pump::tcp_connect_tuned(host, port, budget, &rt.dns, &rt.socket)
-        .with_context(|| format!("connect server {}:{}", host.to_display(), port))?;
+    let stream =
+        pump::tcp_connect_tuned(&endpoint.host, endpoint.port, budget, &rt.dns, &rt.socket)
+            .context("tcp connect")?;
     pump::nodelay(&stream);
     // Bound the whole handshake exchange by the per-attempt budget.
     stream.set_read_timeout(Some(budget))?;
@@ -620,9 +632,7 @@ fn dial_once(
     tx.io_mut().set_write_timeout(None)?;
     let sid = tx.session_id();
     debug!(
-        "pool tunnel {sid:016x} to {}:{} handshaked in {}",
-        host.to_display(),
-        port,
+        "pool tunnel {sid:016x} to {endpoint} handshaked in {}",
         fmt_duration(started.elapsed()),
     );
     Ok(tx.into_session())

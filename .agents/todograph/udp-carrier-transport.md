@@ -6,7 +6,7 @@ priority: 2
 type: decision
 tags: [decision, protocol]
 created_at: 2026-12-22T08:36:35.6754645Z
-updated_at: 2026-12-22T08:36:35.6754645Z
+updated_at: 2026-12-22T14:09:44.173875698Z
 ---
 ## Context
 
@@ -31,3 +31,6 @@ The biggest gaps against hysteria2 are structural and cannot be fixed above TCP:
 
 Decision criteria: interactive p95 latency under loss in `lossy-scenario-benchmark`, effort, and
 how much of the DPI resistance we are willing to trade.
+
+## Triage vs v0.3.0-alpha.1 (needs owner)
+Default verdict: defer/cancel. Bond links partially address the single-TCP-flow loss ceiling; remaining gaps are per-tunnel HoL, no migration, no cross-tunnel stream recovery. A UDP carrier still needs its own reliable stream layer, datagram fragmentation, session mapping and an anti-fingerprint story. Depends on positioning decision and lossy benchmark.

@@ -147,6 +147,7 @@ fn start_client(cpu: usize, server: SocketAddr) -> SocketAddr {
         socket: SocketConfig::default(),
         server: ServerSection {
             address: server.to_string(),
+            endpoints: Vec::new(),
             connect_timeout: 5,
             connect_retries: 0,
             // One stream in flight; a single tunnel keeps the measurement
