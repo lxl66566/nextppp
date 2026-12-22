@@ -45,11 +45,12 @@ use nextppp_common::{
     addr::ProxyAddr,
     flow::TunnelQueue,
     fmt_duration,
-    mux::{CONTROL_STREAM, FrameHeader, FrameKind, REPLY_OK, StreamId, decode_window},
+    mux::{CONTROL_STREAM, FrameHeader, FrameKind, REPLY_OK, StreamId, StreamMode, decode_window},
     pump,
     tunnel::{
-        BufferPool, FrameReader, OutFrame, StreamEvent, StreamEvents, StreamRegistry, StreamSender,
-        TxWire, route_stream, run_writer, stream_channel,
+        BufferPool, DatagramEvents, FrameReader, OutFrame, StreamChannel, StreamEvent,
+        StreamEvents, StreamRegistry, TxWire, datagram_channel, route_datagram, route_stream,
+        run_writer, stream_channel,
     },
 };
 use nextppp_core::{Session, SessionRole, Transmission};
@@ -81,6 +82,24 @@ const POOL_RECHECK: Duration = Duration::from_millis(200);
 #[error("server refused connection to {0}")]
 struct RefusedTarget(String);
 
+/// Stream OPEN pipelined into a dedicated tunnel's handshake.
+pub struct OpenRequest {
+    /// Target address.
+    pub addr: ProxyAddr,
+    /// Stream mode; selects OPEN vs OPEN_DATAGRAM.
+    pub mode: StreamMode,
+}
+
+/// Stream registered before a tunnel's reader starts because its OPEN was
+/// pipelined into the dial handshake.
+#[derive(Debug, Clone, Copy)]
+pub struct PipelinedStream {
+    /// Stream id on the new tunnel.
+    pub sid: StreamId,
+    /// Stream mode of the pipelined OPEN.
+    pub mode: StreamMode,
+}
+
 /// One dialed tunnel: the carrier halves, the mux wire framing and the
 /// lifecycle hooks the pool cannot know about.
 pub struct TunnelEnds<R, W> {
@@ -102,7 +121,7 @@ pub struct TunnelEnds<R, W> {
     /// Stream whose OPEN was pipelined into the dial handshake: the frame
     /// is already on the wire, so the tunnel registers the stream before
     /// its reader starts.
-    pub pipelined: Option<StreamId>,
+    pub pipelined: Option<PipelinedStream>,
 }
 
 /// Pool parameters that differ per inbound (plain vs bond).
@@ -123,14 +142,14 @@ pub trait TunnelDialer: Send + Sync + 'static {
     type W: AsyncWrite + Unpin + Send + 'static;
 
     /// Dials one tunnel, including any per-tunnel retries. `open` is the
-    /// target of the stream this tunnel is dialed for (dedicated and
-    /// overflow dials): single-socket dialers pipeline that stream's OPEN
-    /// into the handshake and report its id in [`TunnelEnds::pipelined`].
-    /// Warm pool dials pass `None`.
+    /// stream this tunnel is dialed for (dedicated and overflow dials):
+    /// single-socket dialers pipeline that stream's OPEN into the handshake
+    /// and report it in [`TunnelEnds::pipelined`]. Warm pool dials pass
+    /// `None`.
     fn dial(
         &self,
         rt: &Arc<ClientRuntime>,
-        open: Option<ProxyAddr>,
+        open: Option<OpenRequest>,
     ) -> impl Future<Output = anyhow::Result<TunnelEnds<Self::R, Self::W>>> + Send;
 
     /// Best-effort upkeep of one live tunnel (bond links topped up toward
@@ -154,9 +173,12 @@ impl TunnelDialer for PlainDialer {
     async fn dial(
         &self,
         rt: &Arc<ClientRuntime>,
-        open: Option<ProxyAddr>,
+        open: Option<OpenRequest>,
     ) -> anyhow::Result<TunnelEnds<Self::R, Self::W>> {
-        let pipelined = open.is_some().then_some(PIPELINED_STREAM);
+        let pipelined = open.as_ref().map(|o| PipelinedStream {
+            sid: PIPELINED_STREAM,
+            mode: o.mode,
+        });
         let (session, io) = dial(rt, open).await?;
         let id = session.session_id();
         io.set_nonblocking(true).context("nonblocking mode")?;
@@ -254,8 +276,53 @@ impl<D: TunnelDialer> Pool<D> {
     /// `connect_timeout`.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub async fn open_stream(&self, addr: &ProxyAddr) -> anyhow::Result<Stream> {
+        let (tunnel, sid, io) = self.open_inner(addr, StreamMode::Tcp).await?;
+        let StreamIo::Tcp(events) = io else {
+            unreachable!("TCP open returned a datagram stream");
+        };
+        Ok(Stream {
+            core: StreamCore::new(sid, tunnel),
+            events,
+        })
+    }
+
+    /// Opens a datagram flow to `addr` on the same pooled/overflow tunnel
+    /// selection as [`Self::open_stream`].
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
+    pub async fn open_datagram(&self, addr: &ProxyAddr) -> anyhow::Result<DatagramStream> {
+        let (tunnel, sid, io) = self.open_inner(addr, StreamMode::Datagram).await?;
+        let StreamIo::Datagram(events) = io else {
+            unreachable!("datagram open returned a TCP stream");
+        };
+        Ok(DatagramStream {
+            core: StreamCore::new(sid, tunnel),
+            events,
+        })
+    }
+
+    /// Server-domain DNS cache shared by dials and client-side UDP target
+    /// resolution.
+    pub(crate) fn dns(&self) -> Arc<nextppp_common::dns::DnsCache> {
+        Arc::clone(&self.rt.dns)
+    }
+
+    /// Connect/handshake timeout toward the server.
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        self.rt.connect_timeout
+    }
+
+    /// Shared open path for both stream modes: pick a pool tunnel, wait for
+    /// the maintainer when the pool is empty, dial a dedicated overflow
+    /// tunnel when the pool is saturated or disabled, then await OPEN's
+    /// REPLY.
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
+    async fn open_inner(
+        &self,
+        addr: &ProxyAddr,
+        mode: StreamMode,
+    ) -> anyhow::Result<(Arc<Tunnel>, StreamId, StreamIo)> {
         if self.params.pool_size == 0 {
-            return self.open_dedicated(addr).await;
+            return self.open_dedicated(addr, mode).await;
         }
         // The pool-wait phase is bounded once, from entry; every dial and
         // OPEN exchange below carries a budget of its own.
@@ -269,7 +336,7 @@ impl<D: TunnelDialer> Pool<D> {
                     // beyond pool capacity degrade to the per-connect dial
                     // cost, never to an error.
                     debug!("pool saturated; opening a dedicated overflow tunnel");
-                    return self.open_dedicated(addr).await;
+                    return self.open_dedicated(addr, mode).await;
                 }
                 // Pool empty: kick the maintainer (it may be idling) and
                 // wait for a tunnel to arrive.
@@ -291,8 +358,8 @@ impl<D: TunnelDialer> Pool<D> {
                 }
                 continue;
             };
-            match tunnel.open(addr, self.rt.connect_timeout).await {
-                Ok(stream) => return Ok(stream),
+            match tunnel.open_mode(addr, self.rt.connect_timeout, mode).await {
+                Ok((sid, io)) => return Ok((tunnel, sid, io)),
                 // Tunnel died mid-open: drop it and try another one.
                 Err(e) if !tunnel.alive() => {
                     self.inner
@@ -310,8 +377,21 @@ impl<D: TunnelDialer> Pool<D> {
     /// Dials a tunnel dedicated to this one stream (pooling disabled or
     /// pool saturated) and awaits its OPEN verdict. Dedicated tunnels die
     /// with their single stream.
-    async fn open_dedicated(&self, addr: &ProxyAddr) -> anyhow::Result<Stream> {
-        let ends = self.dialer.dial(&self.rt, Some(addr.clone())).await?;
+    async fn open_dedicated(
+        &self,
+        addr: &ProxyAddr,
+        mode: StreamMode,
+    ) -> anyhow::Result<(Arc<Tunnel>, StreamId, StreamIo)> {
+        let ends = self
+            .dialer
+            .dial(
+                &self.rt,
+                Some(OpenRequest {
+                    addr: addr.clone(),
+                    mode,
+                }),
+            )
+            .await?;
         let (tunnel, pipelined) = spawn_tunnel(ends, Weak::new());
         let opened = match pipelined {
             Some(open) => {
@@ -319,10 +399,10 @@ impl<D: TunnelDialer> Pool<D> {
                     .open_pipelined(open, addr, self.rt.connect_timeout)
                     .await
             },
-            None => tunnel.open(addr, self.rt.connect_timeout).await,
+            None => tunnel.open_mode(addr, self.rt.connect_timeout, mode).await,
         };
         match opened {
-            Ok(stream) => Ok(stream),
+            Ok((sid, io)) => Ok((tunnel, sid, io)),
             Err(e) => {
                 // Refused target, REPLY timeout or tunnel death: nothing
                 // will ever use this tunnel again, and the server cannot
@@ -391,7 +471,36 @@ pub struct Tunnel {
 struct PipelinedOpen {
     sid: StreamId,
     reply: oneshot::Receiver<bool>,
-    events: StreamEvents,
+    io: StreamIo,
+}
+
+/// Initial mailbox of a newly registered stream, typed by its mode.
+enum StreamIo {
+    Tcp(StreamEvents),
+    Datagram(DatagramEvents),
+}
+
+/// Releases a registered stream if its open future is dropped before the
+/// REPLY verdict (e.g. a caller task aborted mid-open).
+struct OpenGuard<'a> {
+    tunnel: &'a Arc<Tunnel>,
+    sid: StreamId,
+    armed: bool,
+}
+
+impl OpenGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OpenGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tunnel.unregister(self.sid);
+            self.tunnel.queue.close_stream(self.sid);
+        }
+    }
 }
 
 impl Tunnel {
@@ -462,7 +571,7 @@ impl Tunnel {
             .lock()
             .unwrap()
             .values()
-            .map(StreamSender::queued_bytes)
+            .map(StreamChannel::queued_bytes)
             .sum();
         self.queue.in_flight_bytes() + inbound
     }
@@ -472,85 +581,86 @@ impl Tunnel {
     fn register_stream(
         self: &Arc<Tunnel>,
         sid: StreamId,
-    ) -> (oneshot::Receiver<bool>, StreamEvents) {
+        mode: StreamMode,
+    ) -> (oneshot::Receiver<bool>, StreamIo) {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let (ev_tx, ev_rx) = stream_channel();
-        self.queue.open_stream(sid);
+        let (io, chan) = match mode {
+            StreamMode::Tcp => {
+                let (tx, rx) = stream_channel();
+                self.queue.open_stream(sid);
+                (StreamIo::Tcp(rx), StreamChannel::Tcp(tx))
+            },
+            StreamMode::Datagram => {
+                let (tx, rx) = datagram_channel();
+                self.queue.open_datagram_stream(sid);
+                (StreamIo::Datagram(rx), StreamChannel::Datagram(tx))
+            },
+        };
         self.pending.lock().unwrap().insert(sid, reply_tx);
-        self.registry.lock().unwrap().insert(sid, ev_tx);
+        self.registry.lock().unwrap().insert(sid, chan);
         self.streams.fetch_add(1, Ordering::Relaxed);
-        (reply_rx, ev_rx)
+        (reply_rx, io)
     }
 
     /// Resolves a registered stream's REPLY under `deadline`: a refused,
-    /// dead or timed-out open unregisters the stream and fails.
+    /// dead or timed-out open fails and the caller's [`OpenGuard`] releases
+    /// the registration.
     async fn await_reply(
         self: &Arc<Tunnel>,
         sid: StreamId,
         reply_rx: oneshot::Receiver<bool>,
-        events: StreamEvents,
         addr: &ProxyAddr,
         deadline: Instant,
-    ) -> anyhow::Result<Stream> {
+    ) -> anyhow::Result<()> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, reply_rx).await {
-            Ok(Ok(true)) => Ok(Stream {
-                sid,
-                tunnel: Arc::clone(self),
-                events,
-                graceful: false,
-            }),
+            Ok(Ok(true)) => Ok(()),
             Ok(Ok(false)) => {
-                self.unregister(sid);
-                self.queue.remove_stream(sid);
                 Err(RefusedTarget(format!("{}:{}", addr.host.to_display(), addr.port)).into())
             },
             // Pending waiters are dropped by mark_dead: the tunnel is dead.
-            Ok(Err(_)) => {
-                self.unregister(sid);
-                self.queue.remove_stream(sid);
-                anyhow::bail!("tunnel {:016x} died while opening stream {sid}", self.id)
-            },
-            Err(_) => {
-                self.unregister(sid);
-                self.queue.close_stream(sid);
-                anyhow::bail!(
-                    "stream {sid} to {}:{}: REPLY timed out",
-                    addr.host.to_display(),
-                    addr.port,
-                )
-            },
+            Ok(Err(_)) => anyhow::bail!("tunnel {:016x} died while opening stream {sid}", self.id),
+            Err(_) => anyhow::bail!(
+                "stream {sid} to {}:{}: REPLY timed out",
+                addr.host.to_display(),
+                addr.port,
+            ),
         }
     }
 
-    /// Sends OPEN and waits for the server's REPLY under a budget of
-    /// `budget` starting now (see [`Pool::open_stream`] for why the budget
-    /// is per exchange).
+    /// Sends OPEN/OPEN_DATAGRAM and waits for the server's REPLY under a
+    /// budget of `budget` starting now (see [`Pool::open_stream`] for why
+    /// the budget is per exchange).
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    async fn open(
+    async fn open_mode(
         self: &Arc<Tunnel>,
         addr: &ProxyAddr,
         budget: Duration,
-    ) -> anyhow::Result<Stream> {
+        mode: StreamMode,
+    ) -> anyhow::Result<(StreamId, StreamIo)> {
         let deadline = Instant::now() + budget;
         let sid = self.alloc_stream();
-        let (reply_rx, events) = self.register_stream(sid);
+        let (reply_rx, io) = self.register_stream(sid, mode);
+        let mut guard = OpenGuard {
+            tunnel: self,
+            sid,
+            armed: true,
+        };
 
         let mut payload = Vec::new();
         addr.encode_into(&mut payload);
         if self
             .queue
-            .send_control(OutFrame::new(FrameKind::Open, sid, payload))
+            .send_control(OutFrame::new(mode.open_kind(), sid, payload))
             .await
             .is_err()
         {
-            self.unregister(sid);
-            self.queue.remove_stream(sid);
             self.mark_dead();
             anyhow::bail!("tunnel {:016x} closed before OPEN", self.id);
         }
-        self.await_reply(sid, reply_rx, events, addr, deadline)
-            .await
+        self.await_reply(sid, reply_rx, addr, deadline).await?;
+        guard.disarm();
+        Ok((sid, io))
     }
 
     /// Awaits the REPLY of a stream whose OPEN already crossed the wire
@@ -561,60 +671,55 @@ impl Tunnel {
         open: PipelinedOpen,
         addr: &ProxyAddr,
         budget: Duration,
-    ) -> anyhow::Result<Stream> {
+    ) -> anyhow::Result<(StreamId, StreamIo)> {
         let deadline = Instant::now() + budget;
-        self.await_reply(open.sid, open.reply, open.events, addr, deadline)
-            .await
+        let mut guard = OpenGuard {
+            tunnel: self,
+            sid: open.sid,
+            armed: true,
+        };
+        self.await_reply(open.sid, open.reply, addr, deadline)
+            .await?;
+        guard.disarm();
+        Ok((open.sid, open.io))
     }
 }
 
-/// A live mux stream on a pool tunnel. Drop closes it: `CLOSE` unless the
-/// pump marked the exchange graceful (EOF both ways); dedicated tunnels
-/// are torn down with it.
-pub struct Stream {
+/// Shared lifecycle of one live mux stream: unregisters on drop and sends
+/// `CLOSE` unless the TCP pump marked the exchange graceful; dedicated
+/// tunnels are torn down with their last stream.
+struct StreamCore {
     sid: StreamId,
     tunnel: Arc<Tunnel>,
-    /// Incoming events from the tunnel demux (moved into the pump).
-    pub events: StreamEvents,
     graceful: bool,
 }
 
-impl Stream {
-    /// Stream id within the tunnel.
+impl StreamCore {
+    fn new(sid: StreamId, tunnel: Arc<Tunnel>) -> Self {
+        Self {
+            sid,
+            tunnel,
+            graceful: false,
+        }
+    }
+
     #[must_use]
-    pub fn sid(&self) -> StreamId {
+    fn sid(&self) -> StreamId {
         self.sid
     }
 
-    /// Outbound scheduler handle of the owning tunnel.
     #[must_use]
-    pub fn queue(&self) -> TunnelQueue {
+    fn queue(&self) -> TunnelQueue {
         self.tunnel.queue.clone()
     }
 
-    /// Shared payload buffer pool of the owning tunnel.
     #[must_use]
-    pub fn buffer_pool(&self) -> BufferPool {
+    fn buffer_pool(&self) -> BufferPool {
         self.tunnel.buffers.clone()
-    }
-
-    /// Moves the event receiver out for the pump (the stream handle stays
-    /// in charge of deregistration).
-    #[must_use]
-    pub fn take_events(&mut self) -> StreamEvents {
-        // The placeholder channel is never used: the pump owns the real
-        // receiver for the rest of the stream's life.
-        let (_, placeholder) = stream_channel();
-        std::mem::replace(&mut self.events, placeholder)
-    }
-
-    /// Marks a clean both-directions close; suppresses the drop-time CLOSE.
-    pub fn mark_graceful(&mut self) {
-        self.graceful = true;
     }
 }
 
-impl Drop for Stream {
+impl Drop for StreamCore {
     fn drop(&mut self) {
         self.tunnel.unregister(self.sid);
         if self.graceful {
@@ -629,6 +734,83 @@ impl Drop for Stream {
     }
 }
 
+/// A live TCP mux stream on a pool tunnel. Drop closes it: `CLOSE` unless
+/// the pump marked the exchange graceful (EOF both ways).
+pub struct Stream {
+    core: StreamCore,
+    /// Incoming events from the tunnel demux (moved into the pump).
+    pub events: StreamEvents,
+}
+
+impl Stream {
+    /// Stream id within the tunnel.
+    #[must_use]
+    pub fn sid(&self) -> StreamId {
+        self.core.sid()
+    }
+
+    /// Outbound scheduler handle of the owning tunnel.
+    #[must_use]
+    pub fn queue(&self) -> TunnelQueue {
+        self.core.queue()
+    }
+
+    /// Shared payload buffer pool of the owning tunnel.
+    #[must_use]
+    pub fn buffer_pool(&self) -> BufferPool {
+        self.core.buffer_pool()
+    }
+
+    /// Moves the event receiver out for the pump (the stream handle stays
+    /// in charge of deregistration).
+    #[must_use]
+    pub fn take_events(&mut self) -> StreamEvents {
+        // The placeholder channel is never used: the pump owns the real
+        // receiver for the rest of the stream's life.
+        let (_, placeholder) = stream_channel();
+        std::mem::replace(&mut self.events, placeholder)
+    }
+
+    /// Marks a clean both-directions close; suppresses the drop-time CLOSE.
+    pub fn mark_graceful(&mut self) {
+        self.core.graceful = true;
+    }
+}
+
+/// A live UDP datagram flow on a pool tunnel. Drop always closes the flow
+/// (`CLOSE`): datagrams have no graceful half-close.
+pub struct DatagramStream {
+    core: StreamCore,
+    events: DatagramEvents,
+}
+
+impl DatagramStream {
+    /// Stream id within the tunnel.
+    #[must_use]
+    pub fn sid(&self) -> StreamId {
+        self.core.sid()
+    }
+
+    /// Outbound scheduler handle of the owning tunnel.
+    #[must_use]
+    pub fn queue(&self) -> TunnelQueue {
+        self.core.queue()
+    }
+
+    /// Shared payload buffer pool of the owning tunnel.
+    #[must_use]
+    pub fn buffer_pool(&self) -> BufferPool {
+        self.core.buffer_pool()
+    }
+
+    /// Moves the datagram receiver out for the flow pump.
+    #[must_use]
+    pub fn take_events(&mut self) -> DatagramEvents {
+        let (_, placeholder) = datagram_channel();
+        std::mem::replace(&mut self.events, placeholder)
+    }
+}
+
 /// Dials one tunnel with `connect_retries` attempts on routine transport
 /// failures (each attempt a fresh TCP connection to a rotated endpoint;
 /// DNS hits the per-domain cache). The whole dial phase is capped at
@@ -638,7 +820,7 @@ impl Drop for Stream {
 /// per-phase budgets).
 async fn dial(
     rt: &Arc<ClientRuntime>,
-    open: Option<ProxyAddr>,
+    open: Option<OpenRequest>,
 ) -> anyhow::Result<(Session, TcpStream)> {
     let deadline = Instant::now() + rt.connect_timeout * (rt.connect_retries + 1);
     dial_endpoint(rt, deadline, SessionRole::MuxTunnel, open).await
@@ -653,7 +835,7 @@ pub(crate) async fn dial_endpoint(
     rt: &Arc<ClientRuntime>,
     deadline: Instant,
     role: SessionRole,
-    open: Option<ProxyAddr>,
+    open: Option<OpenRequest>,
 ) -> anyhow::Result<(Session, TcpStream)> {
     let rt = Arc::clone(rt);
     tokio::task::spawn_blocking(move || dial_sync(&rt, deadline, role, open.as_ref()))
@@ -665,7 +847,7 @@ fn dial_sync(
     rt: &ClientRuntime,
     deadline: Instant,
     role: SessionRole,
-    open: Option<&ProxyAddr>,
+    open: Option<&OpenRequest>,
 ) -> anyhow::Result<(Session, TcpStream)> {
     let mut attempt = 0u32;
     let mut last: Option<anyhow::Error> = None;
@@ -705,7 +887,7 @@ fn dial_once(
     endpoint: &Endpoint,
     deadline: Instant,
     role: SessionRole,
-    open: Option<&ProxyAddr>,
+    open: Option<&OpenRequest>,
 ) -> anyhow::Result<(Session, TcpStream)> {
     dial_once_inner(rt, endpoint, deadline, role, open)
         .with_context(|| format!("dial endpoint {endpoint}"))
@@ -716,7 +898,7 @@ fn dial_once_inner(
     endpoint: &Endpoint,
     deadline: Instant,
     role: SessionRole,
-    open: Option<&ProxyAddr>,
+    open: Option<&OpenRequest>,
 ) -> anyhow::Result<(Session, TcpStream)> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -746,15 +928,15 @@ fn dial_once_inner(
         // written before the server's handshake reply is read (one RTT
         // saved). Canary/role validation still runs in the confirm phase
         // before any REPLY is consumed.
-        Some(addr) => {
+        Some(open) => {
             tx.handshake_client_send(role)
                 .context("nextppp handshake")?;
             let mut payload = Vec::new();
-            addr.encode_into(&mut payload);
+            open.addr.encode_into(&mut payload);
             let mut wire = Vec::new();
             tx.encrypt_into_prefixed(
                 &mut wire,
-                FrameHeader::new(FrameKind::Open, PIPELINED_STREAM).as_slice(),
+                FrameHeader::new(open.mode.open_kind(), PIPELINED_STREAM).as_slice(),
                 &payload,
             )
             .context("encrypt pipelined OPEN")?;
@@ -827,7 +1009,7 @@ where
         queue,
         registry: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
-        next_stream: AtomicU32::new(pipelined.unwrap_or(0)),
+        next_stream: AtomicU32::new(pipelined.map_or(0, |p| p.sid)),
         streams: AtomicU32::new(0),
         alive: AtomicBool::new(true),
         reader: Mutex::new(None),
@@ -835,9 +1017,13 @@ where
         ctx: Mutex::new(ctx),
         pool,
     });
-    let open = pipelined.map(|sid| {
-        let (reply, events) = tunnel.register_stream(sid);
-        PipelinedOpen { sid, reply, events }
+    let open = pipelined.map(|p| {
+        let (reply, io) = tunnel.register_stream(p.sid, p.mode);
+        PipelinedOpen {
+            sid: p.sid,
+            reply,
+            io,
+        }
     });
     let reader_task = tokio::spawn(run_reader(Arc::clone(&tunnel), reader, writer));
     *tunnel.reader.lock().unwrap() = Some(reader_task);
@@ -869,6 +1055,14 @@ async fn run_reader<R: AsyncRead + Unpin>(
                             StreamEvent::Data(frame.payload),
                             &tunnel.queue,
                         ),
+                        FrameKind::DataDatagram => {
+                            route_datagram(
+                                &tunnel.registry,
+                                frame.stream,
+                                frame.payload,
+                                &tunnel.queue,
+                            );
+                        },
                         FrameKind::Eof => {
                             route_stream(
                                 &tunnel.registry,
@@ -911,7 +1105,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
                         // The frame's arrival already re-armed the
                         // reader's inbound deadline.
                         FrameKind::Pong => {},
-                        FrameKind::Open => {
+                        FrameKind::Open | FrameKind::OpenDatagram => {
                             warn!("{subject} server sent OPEN (role violation)");
                             break;
                         },
@@ -1060,7 +1254,11 @@ mod tests {
         let inbound = test_tunnel();
         inbound.streams.store(1, Ordering::Relaxed);
         let (tx, _rx) = stream_channel();
-        inbound.registry.lock().unwrap().insert(1, tx);
+        inbound
+            .registry
+            .lock()
+            .unwrap()
+            .insert(1, StreamChannel::Tcp(tx));
         route_stream(
             &inbound.registry,
             1,

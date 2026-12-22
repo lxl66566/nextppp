@@ -8,17 +8,30 @@
 //! REPLY  s->c  payload = [status u8]          open verdict (STATUS_*)
 //! DATA   both  payload = stream bytes (non-empty)
 //! EOF    both  half-close: forwards a TCP write-side shutdown
-//! CLOSE  both  abortive teardown: forwards a TCP reset
+//! CLOSE  both  abortive teardown: forwards a TCP reset or closes a datagram flow
 //! WINDOW both  payload = varint credit increment (see [`INITIAL_WINDOW`])
 //! PING   both  tunnel keepalive request, stream id 0, empty payload
 //! PONG   both  tunnel keepalive reply, stream id 0, empty payload
+//! OPEN_DATAGRAM c->s payload = ProxyAddr encoding  open a UDP flow to the target
+//! DATA_DATAGRAM both payload = one UDP datagram (<= [`MAX_DATAGRAM_PAYLOAD`])
 //! ```
 //!
-//! Per-stream flow control: each endpoint starts every stream with
+//! Per-stream flow control: each endpoint starts every TCP stream with
 //! [`INITIAL_WINDOW`] bytes of receive credit in both directions, spends
 //! credit as DATA is queued, and sends WINDOW increments as its pump
 //! consumes bytes out of the inbound mailbox. OPEN/REPLY payloads stay
-//! unchanged because the initial window is a shared constant.
+//! unchanged because the initial window is a shared constant. Datagram
+//! flows share the stream id space and the fair outbound scheduler but do
+//! not use credit windows: UDP is lossy, so datagrams are queued in a
+//! bounded per-stream FIFO and dropped when it is full instead of parking
+//! the sender. A datagram never spans frames; payloads above
+//! [`MAX_DATAGRAM_PAYLOAD`] are dropped.
+//!
+//! One datagram flow maps to one destination: `OPEN_DATAGRAM` carries the
+//! target address and the peer binds a connected socket for source
+//! filtering, so `DATA_DATAGRAM` frames need no per-datagram address header.
+//! `EOF` and `WINDOW` apply to TCP streams only; `CLOSE` tears down either
+//! mode.
 //!
 //! Only the client opens streams, so a single per-tunnel counter suffices
 //! for stream ids (no odd/even split). `EOF`/`CLOSE` exist because the
@@ -46,6 +59,12 @@ pub const HEADER_MAX: usize = 1 + 5;
 /// Stream id reserved for tunnel-level control frames (`PING`/`PONG`).
 /// Real streams are allocated from 1 upwards.
 pub const CONTROL_STREAM: StreamId = 0;
+
+/// Maximum UDP payload bytes carried by one `DATA_DATAGRAM` frame. Larger
+/// datagrams are dropped, never fragmented across frames.
+pub const MAX_DATAGRAM_PAYLOAD: usize = 32 * 1024;
+
+const _: () = assert!(MAX_DATAGRAM_PAYLOAD + HEADER_MAX <= nextppp_core::PPP_BUFFER_SIZE);
 
 /// Initial per-stream receive credit (bytes), identical in both directions
 /// and implied at OPEN/REPLY time. Must stay below the inbound mailbox
@@ -77,13 +96,40 @@ pub enum FrameKind {
     Pong,
     /// Stream receive-credit increment (both directions, varint payload).
     Window,
+    /// Client -> server: open a UDP flow to the encoded target.
+    OpenDatagram,
+    /// UDP datagram payload (both directions, one datagram per frame).
+    DataDatagram,
+}
+
+/// Transport mode of one mux stream; selects the OPEN/DATA frame kinds and
+/// flow-control behaviour (credit windows for TCP, bounded drop for UDP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamMode {
+    /// TCP byte stream (`Open`/`Data`/`Eof`/`Window`).
+    Tcp,
+    /// UDP datagram flow (`OpenDatagram`/`DataDatagram`).
+    Datagram,
+}
+
+impl StreamMode {
+    /// Frame kind opening a stream of this mode.
+    #[must_use]
+    pub const fn open_kind(self) -> FrameKind {
+        match self {
+            Self::Tcp => FrameKind::Open,
+            Self::Datagram => FrameKind::OpenDatagram,
+        }
+    }
 }
 
 impl FrameKind {
     const CLOSE: u8 = 0x04;
     const DATA: u8 = 0x02;
+    const DATA_DATAGRAM: u8 = 0x09;
     const EOF: u8 = 0x03;
     const OPEN: u8 = 0x00;
+    const OPEN_DATAGRAM: u8 = 0x08;
     const PING: u8 = 0x05;
     const PONG: u8 = 0x06;
     const REPLY: u8 = 0x01;
@@ -99,6 +145,8 @@ impl FrameKind {
             Self::PING => Some(Self::Ping),
             Self::PONG => Some(Self::Pong),
             Self::WINDOW => Some(Self::Window),
+            Self::OPEN_DATAGRAM => Some(Self::OpenDatagram),
+            Self::DATA_DATAGRAM => Some(Self::DataDatagram),
             _ => None,
         }
     }
@@ -115,6 +163,8 @@ impl FrameKind {
             Self::Ping => Self::PING,
             Self::Pong => Self::PONG,
             Self::Window => Self::WINDOW,
+            Self::OpenDatagram => Self::OPEN_DATAGRAM,
+            Self::DataDatagram => Self::DATA_DATAGRAM,
         }
     }
 }
@@ -305,6 +355,9 @@ mod tests {
             (FrameKind::Window, 1),
             (FrameKind::Window, 128),
             (FrameKind::Ping, 9),
+            (FrameKind::OpenDatagram, 1),
+            (FrameKind::DataDatagram, 70_000),
+            (FrameKind::DataDatagram, u32::MAX),
         ] {
             let hdr = FrameHeader::new(kind, stream);
             let mut msg = hdr.as_slice().to_vec();
@@ -354,6 +407,25 @@ mod tests {
             decode_window(&encode_window(MAX_STREAM_CREDIT + 1)),
             Err(MuxError::MalformedWindow)
         );
+    }
+
+    #[test]
+    fn stream_mode_selects_distinct_open_kinds() {
+        assert_eq!(StreamMode::Tcp.open_kind(), FrameKind::Open);
+        assert_eq!(StreamMode::Datagram.open_kind(), FrameKind::OpenDatagram);
+        assert_eq!(
+            FrameHeader::new(FrameKind::OpenDatagram, 1).as_slice()[0],
+            0x08
+        );
+        assert_eq!(
+            FrameHeader::new(FrameKind::DataDatagram, 1).as_slice()[0],
+            0x09
+        );
+        // A datagram payload at the cap still fits one frame with its
+        // worst-case header.
+        const {
+            assert!(MAX_DATAGRAM_PAYLOAD + HEADER_MAX <= nextppp_core::PPP_BUFFER_SIZE);
+        }
     }
 
     #[test]

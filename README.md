@@ -42,6 +42,15 @@ nextppp client -c nextppp-client.jsonc
 }
 ```
 
+## SOCKS5 入站
+
+客户端入站仅支持 no-auth 认证，提供 CONNECT 与 UDP ASSOCIATE 两种命令：
+
+- CONNECT：每个连接在隧道池中打开一条 TCP mux 流。
+- UDP ASSOCIATE：绑定一个临时本地 UDP socket，在应答中返回实际 BND.ADDR/BND.PORT；每个目标地址对应一条 datagram mux 流，关联生命周期与 TCP 控制连接绑定，控制连接关闭时所有 UDP 流随之关闭。
+
+UDP 数据报按 RFC 1928 头部解析，`FRAG != 0`、格式错误或负载超过 32 KiB 单帧上限的数据报直接丢弃，数据报不跨帧拆分。每目标流的发送队列有界，队列满时新数据报被丢弃，同一隧道上的 TCP 流照常转发。域名目标通过客户端缓存 DNS 解析，取首个地址；一个关联内的回包发送到最近一次收到请求的本地 UDP 源地址。UDP 流与 TCP 流共享隧道池，因此同样受隧道 TCP 载体的丢包与队头阻塞影响；配置 `bond` 入站后也可通过 `bond.listen` 的聚合隧道承载。
+
 ## 配置
 
 `--init` 生成的示例配置已带注释，按注释修改即可。要点：
@@ -52,6 +61,7 @@ nextppp client -c nextppp-client.jsonc
 - 两端 `obfuscation` 段必须一致（含密码）；除密码外所有字段参与握手校验，不一致会显式报错。
 - `obfuscation` 中的 `masked` / `delta_encode` / `shuffle_data` 是旧版 openppp2 的负载变换，数据面默认关闭（握手前仍强制开启）：`transport` 密文已是均匀随机流，打开只增加单核 CPU 开销。
 - `password` 部署时必须修改（仍为内置占位符时启动会告警）。
+- 隧道保活由 mux PING/PONG 承担：出方向空闲 3s 后发送 PING，入方向连续 8s 无任何入站字节即判定对端失联并关闭隧道，客户端隧道池随后自动重拨。无配置项，内核 TCP keepalive 仍作为兜底。
 - 配置文件为 jsonc，支持注释与尾逗号。
 
 ### 多端点与端口跳跃
@@ -68,7 +78,7 @@ nextppp client -c nextppp-client.jsonc
 服务端与客户端可在顶层 `socket` 段独立调优隧道 socket（本地参数，不参与握手 canary，两端无需一致）：
 
 - `send_buffer` / `recv_buffer`：显式 `SO_SNDBUF` / `SO_RCVBUF`（字节）。默认留空，沿用内核自动调优；固定大小会关闭内核自动调优，仅在确认高 BDP 链路上自动调优不足时设置，并确保不超过 `net.core.wmem_max` / `net.core.rmem_max`（内核会静默截断）。接收缓冲区在 connect/listen 之前设置，保证 TCP window scale 与之匹配。
-- `congestion`：Linux 专用拥塞控制算法，可选 `"cubic"` 或 `"bbr"`；留空沿用系统默认，其他平台忽略（启动时告警）。所选算法需内核可用，否则握手/建连会显式失败。
+- `congestion`：Linux 专用拥塞控制算法，可选 `"cubic"` 或 `"bbr"`；留空沿用系统默认，其他平台忽略（启动时告警）。所选算法需内核可用，否则服务端启动或客户端建连会显式失败。
 
 BBR 需要内核支持并建议由 `fq` qdisc 提供 pacing，可在主机上启用：
 
@@ -101,8 +111,49 @@ sysctl net.ipv4.tcp_available_congestion_control net.ipv4.tcp_congestion_control
 链路本身就是普通的 nextppp 会话（与普通隧道拨同一个服务端口），线上流量
 与普通隧道无法区分，聚合协议全部运行在链路加密之内，不引入新的 DPI 特征。
 
-在 sing-box 里配置两个 socks outbound（分别指向两个入站），按规则把大带宽
-流量（下载、测速、视频）路由到 bond 入站，其余走默认入站即可。
+每个池内的流使用每流信用窗口和公平调度，新流按在途字节数选择最空的隧道；单条隧道的 TCP 载体丢包仍会同时阻塞其上的所有流，跨隧道隔离由前端按规则分流到两个入站完成。先在客户端配置中启用 `bond` 段（示例配置默认注释掉），再在 sing-box 中配置两个 socks outbound 分别指向两个入站，按规则把大带宽流量路由到 bond 入站，交互流量留在默认入站：
+
+```jsonc
+// sing-box 分流示意：交互流量走默认入站，大带宽流量走 bond 入站
+{
+  "inbounds": [{ "type": "mixed", "listen": "127.0.0.1", "listen_port": 2080 }],
+  "outbounds": [
+    { "type": "socks", "tag": "nextppp", "server": "127.0.0.1", "server_port": 1080 },
+    { "type": "socks", "tag": "nextppp-bond", "server": "127.0.0.1", "server_port": 1081 },
+    { "type": "direct", "tag": "direct" },
+  ],
+  "route": {
+    "rules": [
+      { "domain_suffix": [".cn"], "outbound": "direct" },
+      // 测速、视频与大文件站点
+      {
+        "domain_suffix": [
+          "speedtest.net",
+          "speedtest.cn",
+          "fast.com",
+          "speed.cloudflare.com",
+          "youtube.com",
+          "googlevideo.com",
+          "ytimg.com",
+          "netflix.com",
+          "nflxvideo.net",
+          "bilibili.com",
+          "bilivideo.com",
+        ],
+        "outbound": "nextppp-bond",
+      },
+      // 支持进程匹配的平台可按下载工具分流
+      {
+        "process_name": ["aria2c", "curl", "wget", "qbittorrent", "transmission"],
+        "outbound": "nextppp-bond",
+      },
+    ],
+    "final": "nextppp",
+  },
+}
+```
+
+规则按顺序匹配，`final` 指向默认入站，网页、ssh、游戏等交互流量自然留在延迟路径；站点列表也可以换成自建 `rule_set`。`process_name` 规则只在 sing-box 支持进程匹配的平台生效（Linux / Windows / macOS）。
 
 ## 其他
 
@@ -124,6 +175,32 @@ cargo test -p nextppp-client --release --test throughput -- --ignored --nocaptur
 
 同一主机打开旧版负载变换（`masked` + `delta_encode` + `shuffle_data`，5 轮 128 MiB）时中位数约 221 MiB/s，
 关闭后吞吐提升约 2.2 倍。
+
+### 丢包与 RTT 场景基准
+
+`crates/client/tests/lossy_bench.rs` 在测试服务端前放置一个用户态延迟/丢包中继，按固定矩阵测量单流/多流吞吐与交互请求的 setup/frame p95 延迟，无需 root 或 `tc netem`。默认 `full` 矩阵为 0/1/5/10% 丢包 x 50/100/200ms RTT，`fast` 矩阵为 0/5% 丢包 x 50ms RTT；矩阵固定以便多次运行可比。报告默认写入临时目录的 `nextppp-lossy-bench.txt`，可用 `NEXTPPP_LOSSY_OUT` 指定其他路径。
+
+混合场景区分两种语义：
+
+- `lanes`：默认 4 隧道池，bulk 流与交互流落在不同隧道；基准断言 bulk 满载时交互 p95 不随吞吐放大（0% 丢包容差 1.5x + 30ms，有丢包时 2x + 2 RTO + 100ms）。
+- `shared`：`pool_size = 1`，所有流共享一条隧道；受隧道 TCP 载体的丢包与队头阻塞影响，仅输出诊断指标，不做断言。
+
+```sh
+# fast profile（短验证矩阵）
+NEXTPPP_LOSSY_PROFILE=fast cargo test -p nextppp-client --release --test lossy_bench -- --ignored --nocapture
+
+# full profile（完整矩阵，报告写入 /tmp/nextppp-lossy-bench.txt）
+NEXTPPP_LOSSY_PROFILE=full NEXTPPP_LOSSY_OUT=/tmp/nextppp-lossy-bench.txt \
+  cargo test -p nextppp-client --release --test lossy_bench -- --ignored --nocapture
+```
+
+### 多链路聚合吞吐
+
+`crates/client/tests/bond_bench.rs` 对比单连接与 `links` 条聚合链路的吞吐，包含无整形环回与每流令牌桶限速两个阶段：
+
+```sh
+cargo test -p nextppp-client --release --test bond_bench -- --ignored --nocapture
+```
 
 ## 文档
 

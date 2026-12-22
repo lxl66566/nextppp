@@ -5,7 +5,9 @@
 //! Connection model: event-driven on a fixed tokio worker pool. Per
 //! accepted tunnel: one handshake (on the blocking pool, bounded by
 //! `handshake_timeout`), then one writer task + one demux loop; per mux
-//! stream: one pump task ([`nextppp_common::tunnel::pump_stream`]). No
+//! stream: one pump task ([`nextppp_common::tunnel::pump_stream`] for TCP
+//! streams, [`nextppp_common::tunnel::pump_datagram_stream`] for UDP
+//! flows). No
 //! thread-per-connection anywhere, so capacity tracks the async runtime,
 //! not the OS thread limit. Session ids are `random_base + counter`,
 //! never zero.
@@ -35,8 +37,9 @@ use nextppp_common::{
     mux::{CONTROL_STREAM, FrameKind, REPLY_OK, REPLY_REFUSED, StreamId, decode_window},
     pump, shutdown,
     tunnel::{
-        self, BufferPool, FrameReader, OutFrame, StreamEvent, StreamEvents, StreamRegistry, TxWire,
-        route_stream, stream_channel,
+        self, BufferPool, DatagramEvents, FrameReader, OutFrame, StreamChannel, StreamEvent,
+        StreamEvents, StreamRegistry, TxWire, datagram_channel, route_datagram, route_stream,
+        stream_channel,
     },
 };
 use nextppp_core::{ObfuscationKey, Session, SessionRole, Transmission};
@@ -498,12 +501,21 @@ async fn run_demux<R: AsyncRead + Unpin>(
                             &frame.payload,
                             &queue,
                         ),
+                        FrameKind::OpenDatagram => handle_open_datagram(
+                            &ctx,
+                            frame.stream,
+                            &frame.payload,
+                            &queue,
+                        ),
                         FrameKind::Data => route_stream(
                             &registry,
                             frame.stream,
                             StreamEvent::Data(frame.payload),
                             &queue,
                         ),
+                        FrameKind::DataDatagram => {
+                            route_datagram(&registry, frame.stream, frame.payload, &queue);
+                        },
                         FrameKind::Eof => {
                             route_stream(&registry, frame.stream, StreamEvent::Eof, &queue);
                         },
@@ -585,25 +597,32 @@ struct StreamCtx {
     subject: String,
 }
 
-/// Handles one OPEN frame: validates, registers and spawns the stream.
-fn handle_open(ctx: &StreamCtx, stream: StreamId, payload: &[u8], queue: &TunnelQueue) {
+/// Rejects duplicate ids and per-tunnel stream-cap overflow before
+/// registration; bounces CLOSE on rejection.
+fn reserve_stream(ctx: &StreamCtx, stream: StreamId, queue: &TunnelQueue) -> bool {
+    let reg = ctx.registry.lock().unwrap();
+    if reg.contains_key(&stream) {
+        debug!("{} duplicate stream id {stream}", ctx.subject);
+        let _ = queue.try_control(OutFrame::bare(FrameKind::Close, stream));
+        return false;
+    }
+    if let Some(cap) = ctx.rt.max_streams_per_conn
+        && reg.len() as u64 >= cap
     {
-        let reg = ctx.registry.lock().unwrap();
-        if reg.contains_key(&stream) {
-            debug!("{} duplicate stream id {stream}", ctx.subject);
-            let _ = queue.try_control(OutFrame::bare(FrameKind::Close, stream));
-            return;
-        }
-        if let Some(cap) = ctx.rt.max_streams_per_conn
-            && reg.len() as u64 >= cap
-        {
-            debug!(
-                "{} stream {stream} rejected: per-tunnel stream limit {cap}",
-                ctx.subject
-            );
-            let _ = queue.try_control(OutFrame::bare(FrameKind::Close, stream));
-            return;
-        }
+        debug!(
+            "{} stream {stream} rejected: per-tunnel stream limit {cap}",
+            ctx.subject
+        );
+        let _ = queue.try_control(OutFrame::bare(FrameKind::Close, stream));
+        return false;
+    }
+    true
+}
+
+/// Handles one OPEN frame: validates, registers and spawns the TCP stream.
+fn handle_open(ctx: &StreamCtx, stream: StreamId, payload: &[u8], queue: &TunnelQueue) {
+    if !reserve_stream(ctx, stream, queue) {
+        return;
     }
     let addr = match ProxyAddr::decode(payload) {
         Ok(addr) => addr,
@@ -615,7 +634,10 @@ fn handle_open(ctx: &StreamCtx, stream: StreamId, payload: &[u8], queue: &Tunnel
     };
     queue.open_stream(stream);
     let (ev_tx, ev_rx) = stream_channel();
-    ctx.registry.lock().unwrap().insert(stream, ev_tx);
+    ctx.registry
+        .lock()
+        .unwrap()
+        .insert(stream, StreamChannel::Tcp(ev_tx));
     tokio::spawn(handle_stream(
         addr,
         stream,
@@ -623,6 +645,99 @@ fn handle_open(ctx: &StreamCtx, stream: StreamId, payload: &[u8], queue: &Tunnel
         queue.clone(),
         ctx.clone(),
     ));
+}
+
+/// Handles one OPEN_DATAGRAM frame: registers a UDP flow and spawns its
+/// datagram pump.
+fn handle_open_datagram(ctx: &StreamCtx, stream: StreamId, payload: &[u8], queue: &TunnelQueue) {
+    if !reserve_stream(ctx, stream, queue) {
+        return;
+    }
+    let addr = match ProxyAddr::decode(payload) {
+        Ok(addr) => addr,
+        Err(e) => {
+            warn!("{} bad OPEN_DATAGRAM frame: {e}", ctx.subject);
+            let _ = queue.try_control(OutFrame::bare(FrameKind::Close, stream));
+            return;
+        },
+    };
+    queue.open_datagram_stream(stream);
+    let (ev_tx, ev_rx) = datagram_channel();
+    ctx.registry
+        .lock()
+        .unwrap()
+        .insert(stream, StreamChannel::Datagram(ev_tx));
+    tokio::spawn(handle_datagram_stream(
+        addr,
+        stream,
+        ev_rx,
+        queue.clone(),
+        ctx.clone(),
+    ));
+}
+
+/// One proxied UDP flow: bind a connected target socket, REPLY, then pump
+/// datagrams. Oversized datagrams and full-queue pushes are dropped.
+async fn handle_datagram_stream(
+    addr: ProxyAddr,
+    stream: StreamId,
+    events: DatagramEvents,
+    queue: TunnelQueue,
+    ctx: StreamCtx,
+) {
+    let target = format!("{}:{}", addr.host.to_display(), addr.port);
+    let started = Instant::now();
+    let sock = match tunnel::udp_connect(
+        addr.host.clone(),
+        addr.port,
+        ctx.rt.connect_timeout,
+        Arc::clone(&ctx.rt.dns),
+    )
+    .await
+    {
+        Ok(sock) => sock,
+        Err(e) => {
+            info!(
+                "{} udp stream {stream} connect {target} failed: {e}",
+                ctx.subject
+            );
+            let _ = queue
+                .send_control(OutFrame::new(FrameKind::Reply, stream, vec![REPLY_REFUSED]))
+                .await;
+            ctx.registry.lock().unwrap().remove(&stream);
+            queue.remove_stream(stream);
+            return;
+        },
+    };
+    if queue
+        .send_control(OutFrame::new(FrameKind::Reply, stream, vec![REPLY_OK]))
+        .await
+        .is_err()
+    {
+        ctx.registry.lock().unwrap().remove(&stream);
+        queue.remove_stream(stream);
+        return;
+    }
+    ctx.stats.sessions.fetch_add(1, Ordering::Relaxed);
+    info!("{} udp stream {stream} -> {target}", ctx.subject);
+
+    let outcome =
+        tunnel::pump_datagram_stream(sock, stream, events, queue.clone(), ctx.pool.clone()).await;
+    // `sock` is the target side here, so `up` is target->client.
+    ctx.stats
+        .bytes_to_clients
+        .fetch_add(outcome.up, Ordering::Relaxed);
+    ctx.stats
+        .bytes_to_targets
+        .fetch_add(outcome.down, Ordering::Relaxed);
+    tunnel::log_stream_close(
+        &format!("{} udp stream {stream}", ctx.subject),
+        &target,
+        &outcome,
+        started,
+    );
+    ctx.registry.lock().unwrap().remove(&stream);
+    queue.remove_stream(stream);
 }
 
 /// One proxied stream: connect the target, REPLY, then pump.

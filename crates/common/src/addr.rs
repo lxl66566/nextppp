@@ -83,6 +83,16 @@ impl ProxyAddr {
 
     /// Decodes a frame that must be consumed exactly (no trailing bytes).
     pub fn decode(buf: &[u8]) -> Result<Self, AddrError> {
+        let (addr, rest) = Self::decode_prefix(buf)?;
+        if !rest.is_empty() {
+            return Err(AddrError::Malformed);
+        }
+        Ok(addr)
+    }
+
+    /// Decodes one `[ATYP][addr][port BE16]` prefix, returning the address
+    /// and the unconsumed trailing bytes (RFC 1928 UDP request body).
+    pub fn decode_prefix(buf: &[u8]) -> Result<(Self, &[u8]), AddrError> {
         let Some((&atyp, rest)) = buf.split_first() else {
             return Err(AddrError::Malformed);
         };
@@ -113,10 +123,7 @@ impl ProxyAddr {
         };
         let port = after.first_chunk::<2>().ok_or(AddrError::Malformed)?;
         let port = u16::from_be_bytes(*port);
-        if !after[2..].is_empty() {
-            return Err(AddrError::Malformed);
-        }
-        Ok(Self { host, port })
+        Ok((Self { host, port }, &after[2..]))
     }
 }
 
@@ -191,6 +198,21 @@ mod tests {
         let mut v6 = vec![ATYP_IPV6];
         v6.extend_from_slice(&[0u8; 16]);
         assert_eq!(ProxyAddr::decode(&v6), Err(AddrError::Malformed));
+    }
+
+    #[test]
+    fn decode_prefix_leaves_payload_untouched() {
+        let addr = ProxyAddr {
+            host: Host::Ip(Ipv4Addr::LOCALHOST.into()),
+            port: 5353,
+        };
+        let mut wire = addr.encode();
+        wire.extend_from_slice(b"datagram");
+        let (decoded, rest) = ProxyAddr::decode_prefix(&wire).unwrap();
+        assert_eq!(decoded, addr);
+        assert_eq!(rest, b"datagram");
+        // Trailing bytes are rejected by the exact decoder.
+        assert_eq!(ProxyAddr::decode(&wire), Err(AddrError::Malformed));
     }
 
     #[test]

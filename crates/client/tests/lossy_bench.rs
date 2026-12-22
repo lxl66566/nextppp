@@ -17,8 +17,8 @@
 //!
 //! * single-stream and multi-stream steady-state throughput (MiB/s);
 //! * p95 setup and interactive request/response latency for a bulk stream plus N small streams on
-//!   one pool tunnel (`shared`, diagnostic: the current shared-tunnel writer queue is a FIFO, so
-//!   bulk traffic scales interactive latency under loss until per-stream flow control lands);
+//!   one pool tunnel (`shared`, diagnostic: every stream shares the tunnel's TCP loss and
+//!   congestion fate, so bulk traffic still inflates interactive latency);
 //! * the same mix over separate tunnels of the default pool (`lanes`), which is the robust case
 //!   asserted by this benchmark.
 //!
@@ -985,8 +985,8 @@ fn measure_lanes(
 /// Shared-tunnel mix: 1 bulk stream and `INTERACTIVE_STREAMS` interactive
 /// streams all on the single tunnel of a `pool_size = 1` client. This is the
 /// head-of-line stress case; its metrics are reported, not asserted, because
-/// the shared writer queue currently serializes bulk frames ahead of
-/// interactive ones.
+/// per-stream fair queuing cannot undo the tunnel TCP carrier's shared loss
+/// and congestion fate.
 fn measure_shared(
     client: SocketAddr,
     echo: SocketAddr,

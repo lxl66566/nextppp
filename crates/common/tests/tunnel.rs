@@ -19,11 +19,13 @@ use std::{
 };
 
 use nextppp_common::{
-    flow::TunnelQueue,
-    mux::{CONTROL_STREAM, FrameKind, encode_varint},
+    addr::Host,
+    dns::DnsCache,
+    flow::{DatagramSend, TunnelQueue},
+    mux::{CONTROL_STREAM, FrameKind, MAX_DATAGRAM_PAYLOAD, encode_varint},
     tunnel::{
         BufferPool, FrameError, FrameReader, IDLE_TIMEOUT, OutFrame, PING_INTERVAL, TxWire,
-        run_writer,
+        run_writer, udp_connect,
     },
 };
 use nextppp_core::{Error, ObfuscationKey, SessionRole, SessionRx, SessionTx, Transmission};
@@ -239,6 +241,99 @@ async fn prefix_framing_roundtrip_and_clean_eof() {
     drop(queue);
     writer.await.unwrap();
     assert_eq!(reader.next().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn datagram_frames_roundtrip_over_prefix() {
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (a_r, a_w) = tokio::io::split(a);
+    let (b_r, _b_w) = tokio::io::split(b);
+    drop(a_r);
+
+    let queue = TunnelQueue::new(BufferPool::default());
+    let writer = tokio::spawn(run_writer(
+        TxWire::Prefix,
+        a_w,
+        queue.sink(),
+        BufferPool::default(),
+    ));
+    let mut reader = FrameReader::prefix(b_r, BufferPool::default());
+    queue.open_datagram_stream(7);
+    queue.open_stream(1);
+
+    assert_eq!(
+        queue.try_send_datagram(7, vec![0xaa; 4096]),
+        DatagramSend::Queued
+    );
+    // Zero-length datagrams are valid UDP payloads and still take a frame.
+    assert_eq!(queue.try_send_datagram(7, Vec::new()), DatagramSend::Queued);
+    // Oversized datagrams are dropped instead of fragmented.
+    assert_eq!(
+        queue.try_send_datagram(7, vec![0u8; MAX_DATAGRAM_PAYLOAD + 1]),
+        DatagramSend::Dropped
+    );
+    queue.send_data(1, vec![0x11; 8]).await.unwrap();
+
+    let mut frames = Vec::new();
+    for _ in 0..3 {
+        frames.push(reader.next().await.unwrap().expect("frame"));
+    }
+    assert!(frames.iter().any(|f| {
+        f.kind == FrameKind::DataDatagram && f.stream == 7 && f.payload == vec![0xaa; 4096]
+    }));
+    assert!(
+        frames.iter().any(|f| {
+            f.kind == FrameKind::DataDatagram && f.stream == 7 && f.payload.is_empty()
+        })
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| { f.kind == FrameKind::Data && f.stream == 1 && f.payload == vec![0x11; 8] })
+    );
+
+    drop(queue);
+    writer.await.unwrap();
+    assert_eq!(reader.next().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn udp_connect_relays_and_filters_non_peer_sources() {
+    let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let echo = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let (n, src) = target.recv_from(&mut buf).await.unwrap();
+        target.send_to(&buf[..n], src).await.unwrap();
+    });
+
+    let client = udp_connect(
+        Host::Ip("127.0.0.1".parse().unwrap()),
+        target_addr.port(),
+        Duration::from_secs(2),
+        Arc::new(DnsCache::new()),
+    )
+    .await
+    .unwrap();
+    let client_addr = client.local_addr().unwrap();
+    client.send(b"ping").await.unwrap();
+    let mut buf = [0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"ping");
+    echo.await.unwrap();
+
+    // Connected sockets drop datagrams from any other source address.
+    let attacker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    attacker.send_to(b"forged", client_addr).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), client.recv(&mut buf))
+            .await
+            .is_err(),
+        "non-peer datagram reached the connected socket"
+    );
 }
 
 #[tokio::test]

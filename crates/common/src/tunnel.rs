@@ -10,9 +10,11 @@
 //! cipher and reassembles frames from the byte stream — one `read(2)` may
 //! carry several frames or half of one, which the incremental
 //! [`SessionRx::poll_frame_at`] absorbs with a read cursor. The demux
-//! never waits on a stream: each stream has a non-blocking, byte-budgeted
-//! mailbox (see [`stream_channel`]) and a consumer that lags past the
-//! budget is aborted so the tunnel keeps serving its siblings.
+//! never waits on a stream: each TCP stream has a non-blocking,
+//! byte-budgeted mailbox (see [`stream_channel`]) whose lagging consumer is
+//! aborted, while each datagram flow has a bounded mailbox (see
+//! [`datagram_channel`]) that drops datagrams when full; either way the
+//! tunnel keeps serving its siblings.
 
 use std::{
     collections::HashMap,
@@ -28,17 +30,17 @@ use nextppp_core::{BASE94_MAX_FRAME, Error, PPP_BUFFER_SIZE, SessionRx, SessionT
 use spdlog::prelude::*;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpStream, UdpSocket},
     sync::mpsc,
     time::{Instant, timeout_at},
 };
 
 use crate::{
-    flow::{QueueClosed, QueueSink, TunnelQueue},
+    flow::{DatagramSend, QueueClosed, QueueSink, TunnelQueue},
     fmt::{fmt_bytes, fmt_duration},
     mux::{
-        CONTROL_STREAM, FrameHeader, FrameKind, INITIAL_WINDOW, MuxError, StreamId, decode_varint,
-        encode_varint, encode_window, parse_frame,
+        CONTROL_STREAM, FrameHeader, FrameKind, INITIAL_WINDOW, MAX_DATAGRAM_PAYLOAD, MuxError,
+        StreamId, decode_varint, encode_varint, encode_window, parse_frame,
     },
     pump::routine_cause,
 };
@@ -111,7 +113,7 @@ impl BufferPool {
     }
 
     /// Returns a payload buffer once the frame using it has been written.
-    pub(crate) fn put(&self, mut buf: Vec<u8>) {
+    pub fn recycle(&self, mut buf: Vec<u8>) {
         if buf.capacity() == 0 || buf.capacity() > PPP_BUFFER_SIZE {
             return;
         }
@@ -170,6 +172,19 @@ const STREAM_QUEUE_MAX: usize = 1024 * 1024;
 /// The initial flow-control window must leave abort headroom in the
 /// inbound mailbox.
 const _: () = assert!(INITIAL_WINDOW as usize <= STREAM_QUEUE_MAX);
+
+/// Byte budget of one datagram flow's inbound mailbox. UDP is lossy:
+/// datagrams above the budget or the frame budget are dropped instead of
+/// aborting the flow.
+const DATAGRAM_QUEUE_MAX: usize = 256 * 1024;
+
+/// Frame count budget of one datagram flow's inbound mailbox; bounds
+/// zero-length and tiny datagrams independently of the byte budget.
+const DATAGRAM_QUEUE_FRAMES: usize = 64;
+
+/// Receive buffer capacity for datagram pumps: one byte above the payload
+/// limit so a truncated oversized datagram is distinguishable by length.
+const DATAGRAM_RECV_CAP: usize = MAX_DATAGRAM_PAYLOAD + 1;
 
 /// Handle the demux holds to feed one stream's pump without blocking.
 #[derive(Clone)]
@@ -264,10 +279,99 @@ impl StreamEvents {
     }
 }
 
+/// Non-blocking handle the demux holds to feed one datagram flow without
+/// blocking or aborting: an overflowing flow drops datagrams.
+#[derive(Clone)]
+pub struct DatagramSender {
+    events: mpsc::Sender<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+}
+
+/// Receiver half of a datagram flow's bounded mailbox.
+pub struct DatagramEvents {
+    events: mpsc::Receiver<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+}
+
+/// Creates the bounded drop-on-full mailbox of one datagram flow.
+#[must_use]
+pub fn datagram_channel() -> (DatagramSender, DatagramEvents) {
+    let (tx, rx) = mpsc::channel(DATAGRAM_QUEUE_FRAMES);
+    let queued = Arc::new(AtomicUsize::new(0));
+    (
+        DatagramSender {
+            events: tx,
+            queued: Arc::clone(&queued),
+        },
+        DatagramEvents { events: rx, queued },
+    )
+}
+
+impl DatagramSender {
+    /// Queues one datagram without blocking; returns the datagram back when
+    /// the byte/frame budget is full or the receiver is gone.
+    fn try_push(&self, data: Vec<u8>) -> Result<(), (PushError, Vec<u8>)> {
+        let len = data.len();
+        let prev = self.queued.fetch_add(len, Ordering::Relaxed);
+        if prev.saturating_add(len) > DATAGRAM_QUEUE_MAX {
+            self.queued.fetch_sub(len, Ordering::Relaxed);
+            return Err((PushError::Full, data));
+        }
+        match self.events.try_send(data) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(data)) => {
+                self.queued.fetch_sub(len, Ordering::Relaxed);
+                Err((PushError::Full, data))
+            },
+            Err(mpsc::error::TrySendError::Closed(data)) => {
+                self.queued.fetch_sub(len, Ordering::Relaxed);
+                Err((PushError::Closed, data))
+            },
+        }
+    }
+
+    /// Payload bytes currently queued in this flow's mailbox.
+    #[must_use]
+    pub fn queued_bytes(&self) -> usize {
+        self.queued.load(Ordering::Relaxed)
+    }
+}
+
+impl DatagramEvents {
+    /// Awaits the next datagram; `None` once the sender dropped (flow or
+    /// tunnel closed) and queued datagrams are drained.
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        let data = self.events.recv().await?;
+        self.queued.fetch_sub(data.len(), Ordering::Relaxed);
+        Some(data)
+    }
+}
+
+/// One stream's inbound mailbox: TCP event channel or bounded datagram
+/// channel, selected at stream open by the mux frame kind.
+#[derive(Clone)]
+pub enum StreamChannel {
+    /// TCP byte stream (aborting mailbox).
+    Tcp(StreamSender),
+    /// UDP datagram flow (bounded drop-on-full mailbox).
+    Datagram(DatagramSender),
+}
+
+impl StreamChannel {
+    /// Payload bytes queued in this stream's mailbox.
+    #[must_use]
+    pub fn queued_bytes(&self) -> usize {
+        match self {
+            Self::Tcp(tx) => tx.queued_bytes(),
+            Self::Datagram(tx) => tx.queued_bytes(),
+        }
+    }
+}
+
 /// Per-tunnel stream registry: the demux routes events to stream pumps
-/// through these senders. Dropping the registry closes every stream
+/// through these channels. Dropping the registry closes every stream
 /// channel.
-pub type StreamRegistry = Mutex<HashMap<StreamId, StreamSender>>;
+pub type StreamRegistry = Mutex<HashMap<StreamId, StreamChannel>>;
 
 /// Routes one demux event to a stream pump without parking the demux. A
 /// consumer whose backlog exceeds [`STREAM_QUEUE_MAX`] is aborted: its
@@ -280,9 +384,15 @@ pub fn route_stream(
     ev: StreamEvent,
     queue: &TunnelQueue,
 ) {
-    let tx = registry.lock().unwrap().get(&stream).cloned();
-    let Some(tx) = tx else {
+    let chan = registry.lock().unwrap().get(&stream).cloned();
+    let Some(chan) = chan else {
         let _ = queue.try_control(OutFrame::bare(FrameKind::Close, stream));
+        return;
+    };
+    let StreamChannel::Tcp(tx) = chan else {
+        // TCP frame for a datagram flow: protocol violation, abort it.
+        registry.lock().unwrap().remove(&stream);
+        queue.close_stream(stream);
         return;
     };
     match tx.try_push(ev) {
@@ -297,6 +407,37 @@ pub fn route_stream(
             registry.lock().unwrap().remove(&stream);
             queue.close_stream(stream);
         },
+    }
+}
+
+/// Routes one `DATA_DATAGRAM` frame to its flow mailbox without parking
+/// or aborting the demux. A full mailbox drops the datagram (recycling its
+/// buffer); an unknown stream is dropped silently because in-flight
+/// datagrams can race a flow teardown, and a TCP stream receiving a
+/// datagram frame is a protocol violation torn down with CLOSE.
+pub fn route_datagram(
+    registry: &StreamRegistry,
+    stream: StreamId,
+    payload: Vec<u8>,
+    queue: &TunnelQueue,
+) {
+    let chan = registry.lock().unwrap().get(&stream).cloned();
+    match chan {
+        Some(StreamChannel::Datagram(tx)) => match tx.try_push(payload) {
+            Ok(()) => {},
+            Err((PushError::Full, data)) => queue.recycle(data),
+            Err((PushError::Closed, data)) => {
+                queue.recycle(data);
+                registry.lock().unwrap().remove(&stream);
+                queue.close_stream(stream);
+            },
+        },
+        Some(StreamChannel::Tcp(_)) => {
+            registry.lock().unwrap().remove(&stream);
+            queue.close_stream(stream);
+            queue.recycle(payload);
+        },
+        None => queue.recycle(payload),
     }
 }
 
@@ -362,7 +503,7 @@ pub async fn run_writer<W: AsyncWrite + Unpin>(
         out.clear();
         let OutFrame { header, payload } = first;
         let encoded = wire.encode(&mut out, header.as_slice(), &payload);
-        pool.put(payload);
+        pool.recycle(payload);
         if encoded.is_err() {
             break;
         }
@@ -373,7 +514,7 @@ pub async fn run_writer<W: AsyncWrite + Unpin>(
             match sink.try_next() {
                 Some(OutFrame { header, payload }) => {
                     let encoded = wire.encode(&mut out, header.as_slice(), &payload);
-                    pool.put(payload);
+                    pool.recycle(payload);
                     if encoded.is_err() {
                         break 'outer;
                     }
@@ -553,7 +694,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 };
                 let (kind, stream, payload) = parse_frame(msg)?;
                 let owned = match kind {
-                    FrameKind::Data => pool.copy(payload),
+                    FrameKind::Data | FrameKind::DataDatagram => pool.copy(payload),
                     _ => payload.to_vec(),
                 };
                 *start += session.take_consumed();
@@ -570,7 +711,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 let msg = &buf[*start + vlen..*start + vlen + total];
                 let (kind, stream, payload) = parse_frame(msg)?;
                 let owned = match kind {
-                    FrameKind::Data => pool.copy(payload),
+                    FrameKind::Data | FrameKind::DataDatagram => pool.copy(payload),
                     _ => payload.to_vec(),
                 };
                 *start += vlen + total;
@@ -620,6 +761,50 @@ pub async fn tcp_connect(
             .map_err(io::Error::other)??;
     stream.set_nonblocking(true)?;
     TcpStream::from_std(stream)
+}
+
+/// Binds a connected UDP socket to `host:port`. Domains resolve through
+/// `dns` on the blocking pool and use the first address, because a
+/// connected socket filters replies to exactly one peer.
+///
+/// # Errors
+///
+/// Resolution failure/timeout or socket creation/bind/connect failure.
+pub async fn udp_connect(
+    host: crate::addr::Host,
+    port: u16,
+    timeout: Duration,
+    dns: Arc<crate::dns::DnsCache>,
+) -> io::Result<UdpSocket> {
+    let sock = tokio::task::spawn_blocking(move || {
+        let ip = match host {
+            crate::addr::Host::Ip(ip) => ip,
+            crate::addr::Host::Domain(domain) => {
+                let ips = dns.resolve(&domain, timeout)?;
+                *ips.first().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses resolved")
+                })?
+            },
+        };
+        let addr = std::net::SocketAddr::new(ip, port);
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        let bind = if addr.is_ipv4() {
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+        } else {
+            std::net::SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+        };
+        socket.bind(&bind.into())?;
+        socket.connect(&addr.into())?;
+        socket.set_nonblocking(true)?;
+        Ok::<_, io::Error>(std::net::UdpSocket::from(socket))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    UdpSocket::from_std(sock)
 }
 
 // ---------------------------------------------------------------------------
@@ -718,7 +903,7 @@ async fn pump_up(
         let read = (&mut rd).take(STREAM_CHUNK as u64).read_buf(&mut buf).await;
         match read {
             Ok(0) => {
-                pool.put(buf);
+                pool.recycle(buf);
                 return match queue.send_eof(stream) {
                     Ok(()) => DirEnd::Eof,
                     Err(e) => queue_end(e),
@@ -731,7 +916,7 @@ async fn pump_up(
                 }
             },
             Err(e) => {
-                pool.put(buf);
+                pool.recycle(buf);
                 queue.close_stream(stream);
                 return classify_io_end(&e);
             },
@@ -769,7 +954,7 @@ async fn pump_down(
                     bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 }
                 let len = data.len();
-                pool.put(data);
+                pool.recycle(data);
                 if let Err(e) = written {
                     queue.close_stream(stream);
                     return classify_io_end(&e);
@@ -878,6 +1063,127 @@ pub async fn pump_stream(
     }
 }
 
+/// Whether a UDP socket error is per-datagram loss (an ICMP unreachable
+/// surfacing on a connected socket, or an oversized datagram rejected by
+/// the kernel) rather than a fatal fault.
+fn datagram_error_routine(err: &io::Error) -> bool {
+    // Winsock reports an oversized datagram as WSAEMSGSIZE, which std maps
+    // to `Uncategorized`.
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(10040) {
+        return true;
+    }
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+    )
+}
+
+/// Local socket -> tunnel direction of a datagram flow: one received
+/// datagram becomes one `DATA_DATAGRAM` frame. Oversized datagrams and
+/// full-queue drops discard the datagram; the flow stays alive.
+async fn pump_datagram_up(
+    sock: Arc<UdpSocket>,
+    stream: StreamId,
+    queue: TunnelQueue,
+    pool: BufferPool,
+    bytes: Arc<AtomicU64>,
+) -> DirEnd {
+    loop {
+        let mut buf = pool.take(DATAGRAM_RECV_CAP);
+        match sock.recv_buf(&mut buf).await {
+            Ok(len) if len > MAX_DATAGRAM_PAYLOAD => pool.recycle(buf),
+            Ok(len) => {
+                bytes.fetch_add(len as u64, Ordering::Relaxed);
+                match queue.try_send_datagram(stream, buf) {
+                    DatagramSend::Queued | DatagramSend::Dropped => {},
+                    DatagramSend::Closed => return DirEnd::Closed("stream closed"),
+                }
+            },
+            Err(e) if datagram_error_routine(&e) => pool.recycle(buf),
+            Err(e) => {
+                pool.recycle(buf);
+                return classify_io_end(&e);
+            },
+        }
+    }
+}
+
+/// Tunnel -> local socket direction of a datagram flow: one
+/// `DATA_DATAGRAM` frame becomes one sent datagram. A closed stream or a
+/// dead tunnel ends the pump.
+async fn pump_datagram_down(
+    sock: Arc<UdpSocket>,
+    mut events: DatagramEvents,
+    pool: BufferPool,
+    bytes: Arc<AtomicU64>,
+) -> DirEnd {
+    loop {
+        let Some(payload) = events.recv().await else {
+            return DirEnd::Closed("stream closed");
+        };
+        if payload.len() > MAX_DATAGRAM_PAYLOAD {
+            pool.recycle(payload);
+            continue;
+        }
+        let sent = sock.send(&payload).await;
+        pool.recycle(payload);
+        match sent {
+            Ok(n) => {
+                bytes.fetch_add(n as u64, Ordering::Relaxed);
+            },
+            Err(e) if datagram_error_routine(&e) => {},
+            Err(e) => return classify_io_end(&e),
+        }
+    }
+}
+
+/// Pumps one UDP flow against a connected target socket until either side
+/// closes. Datagrams are never fragmented or parked: a full outbound queue
+/// or an oversized datagram is dropped, and only this flow is affected.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub async fn pump_datagram_stream(
+    sock: UdpSocket,
+    stream: StreamId,
+    events: DatagramEvents,
+    queue: TunnelQueue,
+    pool: BufferPool,
+) -> PumpOutcome {
+    let sock = Arc::new(sock);
+    let up_bytes = Arc::new(AtomicU64::new(0));
+    let down_bytes = Arc::new(AtomicU64::new(0));
+    let up = pump_datagram_up(
+        Arc::clone(&sock),
+        stream,
+        queue.clone(),
+        pool.clone(),
+        Arc::clone(&up_bytes),
+    );
+    let down = pump_datagram_down(sock, events, pool, Arc::clone(&down_bytes));
+    tokio::pin!(up);
+    tokio::pin!(down);
+    let end = tokio::select! {
+        end = &mut up => end,
+        end = &mut down => end,
+    };
+    let end = match end {
+        DirEnd::Eof => StreamEnd::Graceful,
+        DirEnd::Closed(c) => StreamEnd::Closed(c),
+        DirEnd::Fault(e) => StreamEnd::Fault(e),
+    };
+    PumpOutcome {
+        up: up_bytes.load(Ordering::Relaxed),
+        down: down_bytes.load(Ordering::Relaxed),
+        end,
+    }
+}
+
 /// Logs a pumped stream's teardown at `info`, escalating to `warn` on a
 /// fault. `subject` identifies the owning connection (e.g.
 /// `[1.2.3.4:5] stream 7` client-side, `session 0123.. stream 7` server-side).
@@ -906,7 +1212,7 @@ mod tests {
         let mut buf = pool.take(1024);
         buf.extend_from_slice(&[7u8; 512]);
         let ptr = buf.as_ptr();
-        pool.put(buf);
+        pool.recycle(buf);
 
         let reused = pool.take(512);
         assert_eq!(reused.as_ptr(), ptr);
@@ -914,9 +1220,33 @@ mod tests {
         assert!(reused.capacity() >= 1024);
 
         // Buffers above the frame ceiling are dropped, not retained.
-        pool.put(Vec::with_capacity(PPP_BUFFER_SIZE + 1));
+        pool.recycle(Vec::with_capacity(PPP_BUFFER_SIZE + 1));
         let fresh = pool.take(512);
         assert_ne!(fresh.as_ptr(), ptr);
+    }
+
+    #[tokio::test]
+    async fn route_datagram_drops_at_mailbox_budget_without_aborting() {
+        let registry = StreamRegistry::default();
+        let queue = TunnelQueue::new(BufferPool::default());
+        let mut sink = queue.sink();
+        let (tx, mut rx) = datagram_channel();
+        registry
+            .lock()
+            .unwrap()
+            .insert(1, StreamChannel::Datagram(tx));
+
+        // Byte-budget overflow drops the new datagram; the flow stays
+        // registered and no CLOSE is bounced.
+        route_datagram(&registry, 1, vec![0xaa; DATAGRAM_QUEUE_MAX], &queue);
+        route_datagram(&registry, 1, vec![0xbb], &queue);
+        assert!(registry.lock().unwrap().contains_key(&1));
+        assert!(sink.try_next().is_none(), "no CLOSE bounced");
+        assert_eq!(rx.recv().await.unwrap().len(), DATAGRAM_QUEUE_MAX);
+
+        // Unknown stream datagrams are dropped silently as well.
+        route_datagram(&registry, 99, vec![0xcc], &queue);
+        assert!(sink.try_next().is_none());
     }
 
     #[tokio::test]
@@ -926,8 +1256,14 @@ mod tests {
         let mut sink = queue.sink();
         let (stalled_tx, mut stalled_rx) = stream_channel();
         let (live_tx, mut live_rx) = stream_channel();
-        registry.lock().unwrap().insert(1, stalled_tx);
-        registry.lock().unwrap().insert(2, live_tx);
+        registry
+            .lock()
+            .unwrap()
+            .insert(1, StreamChannel::Tcp(stalled_tx));
+        registry
+            .lock()
+            .unwrap()
+            .insert(2, StreamChannel::Tcp(live_tx));
         queue.open_stream(1);
         queue.open_stream(2);
 

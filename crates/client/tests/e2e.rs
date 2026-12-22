@@ -5,8 +5,8 @@
 
 use std::{
     collections::HashMap,
-    io::{Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    io::{ErrorKind, Read, Write},
+    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -23,7 +23,7 @@ use nextppp_common::{
         ServerSection, SocketConfig,
     },
     dns::DnsCache,
-    mux::{FrameHeader, FrameKind, INITIAL_WINDOW, parse_frame},
+    mux::{FrameHeader, FrameKind, INITIAL_WINDOW, MAX_DATAGRAM_PAYLOAD, parse_frame},
     proto::{STATUS_OK, STATUS_REFUSED},
     pump,
     tunnel::IDLE_TIMEOUT,
@@ -563,10 +563,14 @@ fn run_mux(
                     return;
                 }
             },
-            // The mini server does not enforce per-stream credit: its
-            // targets only answer bytes the client already sent, so an echo
-            // workload stays far below the initial window.
-            FrameKind::Pong | FrameKind::Window => {},
+            // The mini server serves TCP streams only and does not enforce
+            // per-stream credit: its targets only answer bytes the client
+            // already sent, so an echo workload stays far below the
+            // initial window.
+            FrameKind::OpenDatagram
+            | FrameKind::DataDatagram
+            | FrameKind::Pong
+            | FrameKind::Window => {},
             FrameKind::Reply => return, // role violation
         }
     }
@@ -619,11 +623,11 @@ fn socks5_handshake(mut s: TcpStream, host: &Host, port: u16) -> (TcpStream, u8)
             req.extend_from_slice(d.as_bytes());
         },
         Host::Ip(ip) => match ip {
-            std::net::IpAddr::V4(v4) => {
+            IpAddr::V4(v4) => {
                 req.push(0x01);
                 req.extend_from_slice(&v4.octets());
             },
-            std::net::IpAddr::V6(v6) => {
+            IpAddr::V6(v6) => {
                 req.push(0x04);
                 req.extend_from_slice(&v6.octets());
             },
@@ -1244,7 +1248,9 @@ fn start_hostile_blaster() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
                         | FrameKind::Data
                         | FrameKind::Eof
                         | FrameKind::Reply
-                        | FrameKind::Pong => {},
+                        | FrameKind::Pong
+                        | FrameKind::OpenDatagram
+                        | FrameKind::DataDatagram => {},
                         FrameKind::Close => {
                             closed.fetch_add(1, Ordering::Relaxed);
                             stop.store(true, Ordering::Relaxed);
@@ -1290,12 +1296,7 @@ fn hostile_peer_ignoring_window_is_aborted() {
         match s.read(&mut buf) {
             Ok(0) => break,
             Ok(_) => {},
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 panic!("aborted socks stream stayed open");
             },
             Err(_) => break,
@@ -1340,4 +1341,372 @@ fn interactive_stays_responsive_while_bulk_stream_runs() {
         "interactive latency under bulk load: {worst:?}"
     );
     bulk.join().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// UDP echo targets and SOCKS5 UDP ASSOCIATE helpers
+// ---------------------------------------------------------------------------
+
+/// Echoes every datagram back to its sender until the process exits.
+fn spawn_udp_echo(sock: UdpSocket) {
+    thread::spawn(move || {
+        let mut buf = vec![0u8; 65_536];
+        loop {
+            let Ok((n, src)) = sock.recv_from(&mut buf) else {
+                return;
+            };
+            if sock.send_to(&buf[..n], src).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+fn start_udp_echo() -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    spawn_udp_echo(sock);
+    addr
+}
+
+fn start_udp_echo_v6() -> SocketAddr {
+    let sock = UdpSocket::bind("[::1]:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    spawn_udp_echo(sock);
+    addr
+}
+
+/// Echo bound on both loopback families at one port, so a domain target
+/// resolves to either family regardless of the system resolver order.
+fn start_udp_echo_dual_loopback() -> SocketAddr {
+    let v6 = UdpSocket::bind("[::1]:0").unwrap();
+    let port = v6.local_addr().unwrap().port();
+    let v4 = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    spawn_udp_echo(v6);
+    spawn_udp_echo(v4);
+    SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port)
+}
+
+/// Builds a SOCKS5 UDP request datagram `[RSV][FRAG][ATYP][DST.ADDR][DST.PORT][DATA]`.
+fn udp_request(dest: &ProxyAddr, frag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0, 0, frag];
+    dest.encode_into(&mut out);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn read_socks5_stream_addr<R: Read>(r: &mut R, atyp: u8) -> SocketAddr {
+    let ip = match atyp {
+        0x01 => {
+            let mut octets = [0u8; 4];
+            r.read_exact(&mut octets).unwrap();
+            IpAddr::from(octets)
+        },
+        0x04 => {
+            let mut octets = [0u8; 16];
+            r.read_exact(&mut octets).unwrap();
+            IpAddr::from(octets)
+        },
+        other => panic!("unexpected reply ATYP {other:#04x}"),
+    };
+    let mut port = [0u8; 2];
+    r.read_exact(&mut port).unwrap();
+    SocketAddr::new(ip, u16::from_be_bytes(port))
+}
+
+/// Performs SOCKS5 no-auth + UDP ASSOCIATE, returning the control
+/// connection and the relay's BND address.
+fn socks5_udp_associate(client: SocketAddr) -> (TcpStream, SocketAddr) {
+    let mut s = timed(TcpStream::connect(client).unwrap());
+    s.write_all(&[0x05, 1, 0x00]).unwrap();
+    let mut method = [0u8; 2];
+    s.read_exact(&mut method).unwrap();
+    assert_eq!(method, [0x05, 0x00]);
+    // UDP ASSOCIATE with an unspecified expected client source.
+    s.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head).unwrap();
+    assert_eq!(head[0], 0x05, "bad reply version");
+    assert_eq!(head[1], 0x00, "udp associate refused: rep={:#04x}", head[1]);
+    assert_eq!(head[2], 0x00);
+    let bound = read_socks5_stream_addr(&mut s, head[3]);
+    assert_ne!(bound.port(), 0, "relay must report its ephemeral port");
+    (s, bound)
+}
+
+fn udp_test_socket() -> UdpSocket {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock
+}
+
+/// Sends one SOCKS5 UDP request datagram to the relay.
+fn udp_send(sock: &UdpSocket, relay: SocketAddr, packet: &[u8]) {
+    sock.send_to(packet, relay).unwrap();
+}
+
+/// Receives one SOCKS5 UDP reply, returning its decoded source address and
+/// payload plus the raw packet.
+fn recv_udp_reply(sock: &UdpSocket) -> (SocketAddr, Vec<u8>, Vec<u8>) {
+    let mut buf = vec![0u8; 65_536];
+    let (n, _) = sock.recv_from(&mut buf).unwrap();
+    let packet = buf[..n].to_vec();
+    assert!(packet.len() >= 4, "short udp reply");
+    assert_eq!(&packet[..3], &[0, 0, 0], "reply RSV/FRAG must be zero");
+    let (addr, payload) = ProxyAddr::decode_prefix(&packet[3..]).unwrap();
+    let Host::Ip(ip) = addr.host else {
+        panic!("reply source must be an IP address, got {:?}", addr.host);
+    };
+    (SocketAddr::new(ip, addr.port), payload.to_vec(), packet)
+}
+
+/// Sends one UDP request and receives its reply.
+fn udp_echo(
+    sock: &UdpSocket,
+    relay: SocketAddr,
+    dest: &ProxyAddr,
+    payload: &[u8],
+) -> (SocketAddr, Vec<u8>) {
+    udp_send(sock, relay, &udp_request(dest, 0, payload));
+    let (source, got, _) = recv_udp_reply(sock);
+    assert_eq!(got, payload);
+    (source, got)
+}
+
+/// Asserts that no datagram arrives within the socket's read timeout.
+fn assert_no_udp_reply(sock: &UdpSocket) {
+    let mut buf = [0u8; 2048];
+    match sock.recv_from(&mut buf) {
+        Ok(_) => panic!("unexpected udp reply"),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionRefused
+            ) => {},
+        Err(e) => panic!("unexpected udp recv error: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS5 UDP ASSOCIATE tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn socks5_udp_associate_echo_ipv4_ipv6_and_domain() {
+    let echo4 = start_udp_echo();
+    let echo6 = start_udp_echo_v6();
+    let echo_dual = start_udp_echo_dual_loopback();
+    let server = start_server();
+    let client = start_client(server);
+
+    let (_control, relay) = socks5_udp_associate(client);
+    assert_eq!(relay.ip(), IpAddr::from([127, 0, 0, 1]));
+    let sock = udp_test_socket();
+
+    // IPv4 destination: reply source is the IPv4 target and the reply
+    // header encodes ATYP_IPV4.
+    let dest4 = ProxyAddr {
+        host: Host::Ip(echo4.ip()),
+        port: echo4.port(),
+    };
+    udp_send(
+        &sock,
+        relay,
+        &udp_request(&dest4, 0, b"ping ipv4 over udp associate"),
+    );
+    let (source, payload, raw) = recv_udp_reply(&sock);
+    assert_eq!(payload, b"ping ipv4 over udp associate");
+    assert_eq!(source, echo4);
+    assert_eq!(raw[3], 0x01, "IPv4 header encoding");
+
+    // IPv6 destination over the same association and IPv4 relay socket.
+    let dest6 = ProxyAddr {
+        host: Host::Ip(echo6.ip()),
+        port: echo6.port(),
+    };
+    udp_send(&sock, relay, &udp_request(&dest6, 0, b"ping ipv6 over udp"));
+    let (source, payload, raw) = recv_udp_reply(&sock);
+    assert_eq!(payload, b"ping ipv6 over udp");
+    assert_eq!(source, echo6);
+    assert_eq!(raw[3], 0x04, "IPv6 header encoding");
+
+    // Domain destination resolves through the client's cached DNS.
+    let dest_domain = ProxyAddr {
+        host: Host::Domain(String::from("localhost")),
+        port: echo_dual.port(),
+    };
+    let (source, _) = udp_echo(&sock, relay, &dest_domain, b"ping by domain name");
+    assert_eq!(source.port(), echo_dual.port());
+    assert!(source.ip().is_loopback(), "unexpected source {source}");
+
+    // A second flow to another destination still works on the same
+    // association (per-destination flow mapping).
+    let (source4, _) = udp_echo(&sock, relay, &dest4, b"second destination flow");
+    assert_eq!(source4, echo4);
+}
+
+#[test]
+fn socks5_udp_works_on_dedicated_tunnel() {
+    let echo4 = start_udp_echo();
+    let echo_dual = start_udp_echo_dual_loopback();
+    let server = start_server();
+    // pool_size = 0: every destination flow dials a dedicated tunnel and
+    // pipelines OPEN_DATAGRAM into the handshake.
+    let client = start_client_full(server, 5, 0, 0, 64);
+    let (_control, relay) = socks5_udp_associate(client);
+    let sock = udp_test_socket();
+    let dest4 = ProxyAddr {
+        host: Host::Ip(echo4.ip()),
+        port: echo4.port(),
+    };
+    let (source, _) = udp_echo(&sock, relay, &dest4, b"dedicated datagram tunnel");
+    assert_eq!(source, echo4);
+    let dest_domain = ProxyAddr {
+        host: Host::Domain(String::from("localhost")),
+        port: echo_dual.port(),
+    };
+    let (source, _) = udp_echo(&sock, relay, &dest_domain, b"dedicated domain flow");
+    assert_eq!(source.port(), echo_dual.port());
+}
+
+#[test]
+fn socks5_udp_drops_frag_and_oversized_without_closing_association() {
+    let echo = start_udp_echo();
+    let server = start_server();
+    let client = start_client(server);
+    let (_control, relay) = socks5_udp_associate(client);
+    let sock = udp_test_socket();
+    sock.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let dest = ProxyAddr {
+        host: Host::Ip(echo.ip()),
+        port: echo.port(),
+    };
+    udp_echo(&sock, relay, &dest, b"baseline");
+
+    // Non-zero FRAG is dropped (fragmentation is unsupported).
+    let mut frag = udp_request(&dest, 0, b"fragmented");
+    frag[2] = 1;
+    udp_send(&sock, relay, &frag);
+    assert_no_udp_reply(&sock);
+
+    // Payloads above one datagram frame are dropped, never fragmented.
+    let oversized = vec![0x5a_u8; MAX_DATAGRAM_PAYLOAD + 1];
+    udp_send(&sock, relay, &udp_request(&dest, 0, &oversized));
+    assert_no_udp_reply(&sock);
+
+    // Malformed/truncated headers are dropped as well.
+    udp_send(&sock, relay, &[0, 0, 0, 0x01, 127]);
+    assert_no_udp_reply(&sock);
+
+    // The association is still healthy after all dropped datagrams.
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (source, _) = udp_echo(&sock, relay, &dest, b"still alive");
+    assert_eq!(source, echo);
+}
+
+#[test]
+fn socks5_udp_association_ends_with_control_connection() {
+    let echo = start_udp_echo();
+    let server = start_server();
+    let client = start_client(server);
+    let (control, relay) = socks5_udp_associate(client);
+    let sock = udp_test_socket();
+    let dest = ProxyAddr {
+        host: Host::Ip(echo.ip()),
+        port: echo.port(),
+    };
+    udp_echo(&sock, relay, &dest, b"before control close");
+
+    drop(control);
+    sock.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let packet = udp_request(&dest, 0, b"after control close");
+    let mut closed = false;
+    while Instant::now() < deadline {
+        if sock.send_to(&packet, relay).is_err() {
+            closed = true;
+            break;
+        }
+        let mut buf = [0u8; 2048];
+        match sock.recv_from(&mut buf) {
+            Ok(_) => thread::sleep(Duration::from_millis(20)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                closed = true;
+                break;
+            },
+            Err(e) => panic!("unexpected udp recv error: {e}"),
+        }
+    }
+    assert!(
+        closed,
+        "udp relay kept answering after the TCP control connection closed"
+    );
+}
+
+#[test]
+fn socks5_udp_burst_keeps_sibling_tcp_and_association_healthy() {
+    let udp_echo_target = start_udp_echo();
+    let tcp_echo = start_echo();
+    let server = start_server();
+    let client = start_client_full(server, 5, 0, 1, 64);
+
+    let (_control, relay) = socks5_udp_associate(client);
+    let sock = udp_test_socket();
+    let dest = ProxyAddr {
+        host: Host::Ip(udp_echo_target.ip()),
+        port: udp_echo_target.port(),
+    };
+    udp_echo(&sock, relay, &dest, b"warm up");
+
+    // Sibling TCP stream on the same pool tunnel.
+    let mut sibling = socks5_connect(client, &Host::Ip(tcp_echo.ip()), tcp_echo.port());
+
+    // Burst more datagrams than the bounded flow queues hold, without
+    // reading replies, while the sibling TCP stream keeps round-tripping.
+    // The drop-on-full policy is pinned deterministically by the common
+    // TunnelQueue and datagram mailbox tests; this exercises the real
+    // client/server pumps end to end.
+    let burst_sock = sock.try_clone().unwrap();
+    let burst_packet = udp_request(&dest, 0, &vec![0x33u8; 512]);
+    let burst = thread::spawn(move || {
+        for _ in 0..256 {
+            if burst_sock.send_to(&burst_packet, relay).is_err() {
+                return;
+            }
+        }
+    });
+    for i in 0..5u8 {
+        let started = Instant::now();
+        echo_roundtrip(&mut sibling, &[i; 64]);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "sibling TCP delayed during UDP burst ({:?})",
+            started.elapsed()
+        );
+    }
+    burst.join().unwrap();
+
+    // The association survives; drain queued burst replies until a fresh
+    // tagged datagram comes back.
+    let tag = b"post-burst datagram";
+    udp_send(&sock, relay, &udp_request(&dest, 0, tag));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut echoed = false;
+    while Instant::now() < deadline {
+        let (_, payload, _) = recv_udp_reply(&sock);
+        if payload == tag {
+            echoed = true;
+            break;
+        }
+    }
+    assert!(echoed, "association stopped echoing after the burst");
+    echo_roundtrip(&mut sibling, b"sibling tcp still healthy");
 }

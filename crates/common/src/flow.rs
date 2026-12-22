@@ -17,6 +17,12 @@
 //! `EOF` is deliberately not a priority control frame: it must follow the
 //! stream's queued DATA (half-close ordering), so it rides the per-stream
 //! FIFO where round-robin still keeps it ahead of other streams' backlog.
+//!
+//! Datagram flows share the same per-stream FIFO, fair ring and close
+//! lifecycle, but not the credit window: UDP is lossy, so
+//! [`TunnelQueue::try_send_datagram`] never waits. A datagram that does not
+//! fit the byte/frame budget (or exceeds [`MAX_DATAGRAM_PAYLOAD`]) is
+//! dropped, leaving the demux and sibling streams unaffected.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -29,7 +35,10 @@ use std::{
 use tokio::sync::Notify;
 
 use crate::{
-    mux::{FrameKind, INITIAL_WINDOW, MAX_STREAM_CREDIT, MuxError, StreamId},
+    mux::{
+        FrameKind, INITIAL_WINDOW, MAX_DATAGRAM_PAYLOAD, MAX_STREAM_CREDIT, MuxError, StreamId,
+        StreamMode,
+    },
     tunnel::{BufferPool, OutFrame, STREAM_CHUNK},
 };
 
@@ -67,6 +76,17 @@ pub enum QueueClosed {
     Stream,
 }
 
+/// Result of a non-blocking datagram enqueue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatagramSend {
+    /// Frame queued for the writer.
+    Queued,
+    /// Dropped: oversized datagram or full outbound budget.
+    Dropped,
+    /// Stream or tunnel is gone; the sender should stop.
+    Closed,
+}
+
 /// Shared outbound scheduler and per-stream flow state of one tunnel.
 /// Cloned handles keep the writer alive; the writer exits once every clone
 /// is dropped and the queues drain.
@@ -96,6 +116,8 @@ struct QueueState {
 }
 
 struct StreamState {
+    /// Transport mode; selects credit windows vs bounded datagram drops.
+    mode: StreamMode,
     /// Outbound FIFO (DATA and the trailing EOF).
     frames: VecDeque<OutFrame>,
     /// Payload bytes in `frames` (frames themselves excluded).
@@ -116,8 +138,9 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn new() -> Self {
+    fn new(mode: StreamMode) -> Self {
         Self {
+            mode,
             frames: VecDeque::new(),
             queued_bytes: 0,
             credit: INITIAL_WINDOW,
@@ -189,10 +212,23 @@ impl TunnelQueue {
         }
     }
 
-    /// Registers a stream's outbound FIFO, send credit and rx window state.
+    /// Registers a TCP stream's outbound FIFO, send credit and rx window
+    /// state.
     pub fn open_stream(&self, sid: StreamId) {
+        self.open_mode(sid, StreamMode::Tcp);
+    }
+
+    /// Registers a datagram flow's outbound FIFO; it uses the shared fair
+    /// ring but no credit window (see [`Self::try_send_datagram`]).
+    pub fn open_datagram_stream(&self, sid: StreamId) {
+        self.open_mode(sid, StreamMode::Datagram);
+    }
+
+    fn open_mode(&self, sid: StreamId, mode: StreamMode) {
         let mut st = self.inner.state.lock().unwrap();
-        st.streams.entry(sid).or_insert_with(StreamState::new);
+        st.streams
+            .entry(sid)
+            .or_insert_with(|| StreamState::new(mode));
     }
 
     /// Aborts a stream locally: drops its queued DATA (recycling payload
@@ -203,7 +239,7 @@ impl TunnelQueue {
             self.inner.drop_stream_locked(&mut st, sid)
         };
         for frame in frames {
-            self.inner.pool.put(frame.payload);
+            self.inner.pool.recycle(frame.payload);
         }
     }
 
@@ -226,7 +262,7 @@ impl TunnelQueue {
             }
         };
         for frame in frames {
-            self.inner.pool.put(frame.payload);
+            self.inner.pool.recycle(frame.payload);
         }
     }
 
@@ -290,17 +326,17 @@ impl TunnelQueue {
                 let mut st = self.inner.state.lock().unwrap();
                 if st.closed {
                     drop(st);
-                    self.inner.pool.put(payload);
+                    self.inner.pool.recycle(payload);
                     return Err(QueueClosed::Tunnel);
                 }
                 let Some(flow) = st.streams.get_mut(&sid) else {
                     drop(st);
-                    self.inner.pool.put(payload);
+                    self.inner.pool.recycle(payload);
                     return Err(QueueClosed::Stream);
                 };
-                if flow.finished {
+                if flow.finished || flow.mode != StreamMode::Tcp {
                     drop(st);
-                    self.inner.pool.put(payload);
+                    self.inner.pool.recycle(payload);
                     return Err(QueueClosed::Stream);
                 }
                 let fits = flow.credit >= need
@@ -327,6 +363,54 @@ impl TunnelQueue {
         }
     }
 
+    /// Non-blocking datagram enqueue: bounded by the stream's outbound
+    /// byte/frame budget and never waiting for peer credit. Oversized
+    /// datagrams and full-queue pushes drop the datagram (recycling its
+    /// buffer); only a closed stream/tunnel returns [`DatagramSend::Closed`].
+    #[must_use]
+    pub fn try_send_datagram(&self, sid: StreamId, payload: Vec<u8>) -> DatagramSend {
+        let len = payload.len();
+        if len > MAX_DATAGRAM_PAYLOAD {
+            self.inner.pool.recycle(payload);
+            return DatagramSend::Dropped;
+        }
+        let mut payload = Some(payload);
+        let outcome = {
+            let mut st = self.inner.state.lock().unwrap();
+            if st.closed {
+                DatagramSend::Closed
+            } else if let Some(flow) = st.streams.get_mut(&sid) {
+                if flow.finished || flow.mode != StreamMode::Datagram {
+                    DatagramSend::Closed
+                } else if flow.queued_bytes + len > STREAM_OUTBOUND_BYTES
+                    || flow.frames.len() >= STREAM_OUTBOUND_FRAMES
+                {
+                    DatagramSend::Dropped
+                } else {
+                    flow.queued_bytes += len;
+                    let data = payload.take().expect("payload present");
+                    flow.frames
+                        .push_back(OutFrame::new(FrameKind::DataDatagram, sid, data));
+                    let was_idle = !flow.in_ring;
+                    flow.in_ring = true;
+                    if was_idle {
+                        st.ring.push_front(sid);
+                    }
+                    self.inner.queued_bytes.fetch_add(len, Ordering::Relaxed);
+                    DatagramSend::Queued
+                }
+            } else {
+                DatagramSend::Closed
+            }
+        };
+        if let Some(data) = payload {
+            self.inner.pool.recycle(data);
+        } else {
+            self.inner.ready.notify_one();
+        }
+        outcome
+    }
+
     /// Queues `EOF` behind the stream's DATA frames. No credit or queue
     /// capacity is needed: the frame carries no bytes.
     ///
@@ -341,7 +425,7 @@ impl TunnelQueue {
         let Some(flow) = st.streams.get_mut(&sid) else {
             return Err(QueueClosed::Stream);
         };
-        if flow.finished {
+        if flow.finished || flow.mode != StreamMode::Tcp {
             return Err(QueueClosed::Stream);
         }
         flow.frames.push_back(OutFrame::bare(FrameKind::Eof, sid));
@@ -386,6 +470,9 @@ impl TunnelQueue {
         let Some(flow) = st.streams.get_mut(&sid) else {
             return Ok(());
         };
+        if flow.mode != StreamMode::Tcp {
+            return Ok(());
+        }
         let sum = flow
             .credit
             .checked_add(credit)
@@ -415,6 +502,11 @@ impl TunnelQueue {
             .values()
             .map(|f| INITIAL_WINDOW.saturating_sub(f.credit) as usize)
             .sum()
+    }
+
+    /// Returns a dropped or decoded payload buffer to the tunnel pool.
+    pub fn recycle(&self, buf: Vec<u8>) {
+        self.inner.pool.recycle(buf);
     }
 }
 
@@ -707,6 +799,70 @@ mod tests {
         queue.open_stream(2);
         queue.finish_stream(2);
         assert_eq!(queue.send_eof(2), Err(QueueClosed::Stream));
+    }
+
+    #[tokio::test]
+    async fn datagram_queue_drops_on_full_without_touching_tcp_sibling() {
+        let queue = TunnelQueue::new(BufferPool::default());
+        let mut sink = queue.sink();
+        queue.open_stream(1);
+        queue.open_datagram_stream(2);
+
+        // TCP send/eof APIs reject datagram streams; datagram enqueue
+        // rejects TCP streams.
+        assert_eq!(queue.send_eof(2), Err(QueueClosed::Stream));
+        assert_eq!(
+            queue.send_data(2, vec![0u8; 8]).await,
+            Err(QueueClosed::Stream)
+        );
+        assert_eq!(
+            queue.try_send_datagram(1, vec![0u8; 8]),
+            DatagramSend::Closed
+        );
+
+        // Oversized datagrams drop immediately.
+        assert_eq!(
+            queue.try_send_datagram(2, vec![0u8; MAX_DATAGRAM_PAYLOAD + 1]),
+            DatagramSend::Dropped
+        );
+
+        // Fill the datagram budget without draining: the next push drops
+        // while the queued frames stay bounded by the budget.
+        let chunk = 16 * 1024;
+        let mut queued = 0usize;
+        while queue.try_send_datagram(2, vec![0xaa; chunk]) == DatagramSend::Queued {
+            queued += chunk;
+        }
+        assert!(queued <= STREAM_OUTBOUND_BYTES);
+        assert_eq!(queue.queued_bytes(), queued);
+        assert_eq!(
+            queue.try_send_datagram(2, vec![1u8; 8]),
+            DatagramSend::Dropped
+        );
+
+        // A sibling TCP stream still enqueues and is scheduled on the same
+        // fair ring after the datagram backlog.
+        queue.send_data(1, vec![0x55; 4]).await.unwrap();
+        let mut saw_tcp = false;
+        while let Some(frame) = sink.try_next() {
+            let (kind, sid, _) = crate::mux::parse_frame(frame.header.as_slice()).unwrap();
+            assert_eq!(
+                sid,
+                if kind == FrameKind::DataDatagram {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert!(matches!(kind, FrameKind::DataDatagram | FrameKind::Data));
+            saw_tcp |= kind == FrameKind::Data;
+        }
+        assert!(saw_tcp, "sibling TCP DATA frame must drain");
+        assert_eq!(queue.queued_bytes(), 0);
+
+        // WINDOW frames on datagram flows are ignored, not credit errors.
+        queue.open_datagram_stream(3);
+        assert_eq!(queue.on_window(3, 1024), Ok(()));
     }
 
     #[tokio::test]

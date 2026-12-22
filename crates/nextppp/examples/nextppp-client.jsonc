@@ -1,6 +1,7 @@
 {
-  // Local SOCKS5 inbound (latency path). Point a front-end proxy (e.g.
-  // sing-box's socks outbound) here; routing/splitting is its job.
+  // Local SOCKS5 inbound (latency path). Serves CONNECT and UDP ASSOCIATE.
+  // Point a front-end proxy (e.g. sing-box's socks outbound) here;
+  // routing/splitting is its job.
   "listen": "127.0.0.1:1080",
 
   // Optional second SOCKS5 inbound (bandwidth path): streams ride bonded
@@ -57,7 +58,8 @@
     // tunnels, cutting per-connect cost to ~0 RTT and keeping the
     // thread/fd footprint flat under connection bursts. Streams on one
     // tunnel share its TCP loss fate (head-of-line); pool_size spreads
-    // the risk. Set "enabled": false (or pool_size 0) for one dedicated
+    // the risk and new streams pick the tunnel with the least in-flight
+    // bytes. Set "enabled": false (or pool_size 0) for one dedicated
     // tunnel per CONNECT (the pre-mux behavior).
     // "mux": {
     //     "enabled": true,

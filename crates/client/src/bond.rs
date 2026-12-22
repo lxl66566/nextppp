@@ -23,7 +23,6 @@ use aggligator::{
     io::{IoRx, IoTx},
 };
 use nextppp_common::{
-    addr::ProxyAddr,
     link::{LinkReadHalf, LinkWriteHalf, bond_cfg, split_link},
     tunnel::{BufferPool, FrameReader, TxWire},
 };
@@ -32,7 +31,7 @@ use spdlog::prelude::*;
 
 use crate::{
     ClientRuntime,
-    pool::{Tunnel, TunnelDialer, TunnelEnds, dial_endpoint},
+    pool::{OpenRequest, Tunnel, TunnelDialer, TunnelEnds, dial_endpoint},
 };
 
 /// Link read half over a tokio TCP read half.
@@ -54,7 +53,7 @@ impl TunnelDialer for BondDialer {
     async fn dial(
         &self,
         rt: &Arc<ClientRuntime>,
-        _open: Option<ProxyAddr>,
+        _open: Option<OpenRequest>,
     ) -> anyhow::Result<TunnelEnds<Self::R, Self::W>> {
         let bond = rt
             .bond
