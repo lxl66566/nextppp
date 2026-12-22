@@ -23,6 +23,7 @@ use aggligator::{
     io::{IoRx, IoTx},
 };
 use nextppp_common::{
+    addr::ProxyAddr,
     link::{LinkReadHalf, LinkWriteHalf, bond_cfg, split_link},
     tunnel::{BufferPool, FrameReader, TxWire},
 };
@@ -50,7 +51,11 @@ impl TunnelDialer for BondDialer {
     type R = ReceiverStream;
     type W = SenderSink;
 
-    async fn dial(&self, rt: &Arc<ClientRuntime>) -> anyhow::Result<TunnelEnds<Self::R, Self::W>> {
+    async fn dial(
+        &self,
+        rt: &Arc<ClientRuntime>,
+        _open: Option<ProxyAddr>,
+    ) -> anyhow::Result<TunnelEnds<Self::R, Self::W>> {
         let bond = rt
             .bond
             .as_ref()
@@ -161,6 +166,9 @@ impl TunnelDialer for BondDialer {
             id,
             teardown: Some(Box::new(move || terminator.terminate())),
             ctx: Some(Box::new(control)),
+            // The mux tunnel body runs inside the aggregated channel,
+            // which is established after link handshakes.
+            pipelined: None,
         })
     }
 
@@ -224,7 +232,7 @@ async fn dial_link(rt: &Arc<ClientRuntime>) -> anyhow::Result<(LinkRead, LinkWri
     // Per-link whole-dial-phase cap; each attempt keeps a full
     // `connect_timeout` budget (see `PlainDialer::dial`).
     let deadline = Instant::now() + rt.connect_timeout * (rt.connect_retries + 1);
-    let (session, io) = dial_endpoint(rt, deadline, SessionRole::BondLink).await?;
+    let (session, io) = dial_endpoint(rt, deadline, SessionRole::BondLink, None).await?;
     let tag = io
         .peer_addr()
         .map_or_else(|_| String::from("?"), |a| a.to_string());

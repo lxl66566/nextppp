@@ -542,6 +542,18 @@ impl<T, R: Rng> Transmission<T, R> {
         self.tx.encrypt_into(out, plaintext)
     }
 
+    /// Prefixed variant of [`Self::encrypt_into`]: the wire message is
+    /// `prefix || payload` (mux framing: kind + varint stream id + payload).
+    #[cfg_attr(feature = "hotpath", hotpath::measure(impl_type = "Transmission"))]
+    pub fn encrypt_into_prefixed(
+        &mut self,
+        out: &mut Vec<u8>,
+        prefix: &[u8],
+        payload: &[u8],
+    ) -> Result<()> {
+        self.tx.encrypt_into_prefixed(out, prefix, payload)
+    }
+
     /// Decrypts one complete wire packet (in-memory inverse of
     /// [`Self::encrypt_into`]).
     pub fn decrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>> {

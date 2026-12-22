@@ -37,10 +37,23 @@ use nextppp_server::ServerRuntime;
 
 /// Echo target: reflects bytes, propagates half-closes.
 fn start_echo() -> SocketAddr {
+    spawn_echo(None)
+}
+
+/// Echo target that records when its first connection arrives.
+fn start_signaled_echo() -> (SocketAddr, Arc<AtomicBool>) {
+    let accepted = Arc::new(AtomicBool::new(false));
+    (spawn_echo(Some(Arc::clone(&accepted))), accepted)
+}
+
+fn spawn_echo(accepted: Option<Arc<AtomicBool>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         for conn in listener.incoming().flatten() {
+            if let Some(flag) = &accepted {
+                flag.store(true, Ordering::Release);
+            }
             thread::spawn(move || {
                 let mut conn = conn;
                 let mut buf = [0u8; 4096];
@@ -247,6 +260,43 @@ fn start_blackhole_relay(upstream: SocketAddr) -> (SocketAddr, Arc<AtomicBool>, 
         }
     });
     (addr, frozen, conns)
+}
+
+/// Relay that forwards client -> server immediately but holds the
+/// server -> client direction until `gate` opens, then forwards; gives up
+/// after a bounded wait and sets `timed_out`. Models a handshake reply
+/// delayed relative to the client's uplink: a client that sends its OPEN
+/// before reading the reply passes straight through, one that waits for
+/// the reply stalls until the bound expires.
+fn start_gated_relay(
+    upstream: SocketAddr,
+    gate: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let up = TcpStream::connect(upstream).unwrap();
+            let up_w = up.try_clone().unwrap();
+            let conn_r = conn.try_clone().unwrap();
+            thread::spawn(move || copy_stream(conn_r, up_w, None));
+            let gate = Arc::clone(&gate);
+            let timed_out = Arc::clone(&timed_out);
+            thread::spawn(move || {
+                let started = Instant::now();
+                while !gate.load(Ordering::Acquire) {
+                    if started.elapsed() >= Duration::from_secs(5) {
+                        timed_out.store(true, Ordering::Release);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                copy_stream(up, conn, None);
+            });
+        }
+    });
+    addr
 }
 
 /// A stand-in server address whose connection #0 is forwarded to `first`
@@ -889,6 +939,51 @@ fn half_close_propagates_through_tunnel() {
     let mut got = Vec::new();
     s.read_to_end(&mut got).unwrap();
     assert_eq!(got, b"ping");
+}
+
+/// Dedicated dials pipeline the first OPEN into the client handshake
+/// flight: the server processes the OPEN (reaching the target) before
+/// its own handshake reply is released toward the client.
+#[test]
+fn dedicated_dial_pipelines_open_into_handshake() {
+    let (echo, accepted) = start_signaled_echo();
+    let server = start_server();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let relay = start_gated_relay(server, accepted, Arc::clone(&timed_out));
+    // Dedicated mode: one tunnel per CONNECT, target known at dial time.
+    let client = start_client_full(relay, 5, 0, 0, 64);
+
+    let mut s = socks5_connect(client, &Host::Ip("127.0.0.1".parse().unwrap()), echo.port());
+    assert!(
+        !timed_out.load(Ordering::Acquire),
+        "the OPEN must arrive before the handshake reply is forwarded"
+    );
+    echo_roundtrip(&mut s, b"pipelined open");
+}
+
+/// Pipelined dials still verify the server's flag canary before the
+/// stream is accepted: an obfuscation mismatch fails the dedicated dial.
+#[test]
+fn pipelined_dial_rejects_flags_mismatch() {
+    let echo = start_echo();
+    let server = start_server();
+    let client = spawn_client(ServerSection {
+        address: server.to_string(),
+        endpoints: Vec::new(),
+        connect_timeout: 2,
+        connect_retries: 1,
+        mux: MuxSection {
+            enabled: true,
+            pool_size: 0,
+            max_streams: 64,
+        },
+        obfuscation: ObfuscationConfig {
+            shuffle_data: !ObfuscationConfig::default().shuffle_data,
+            ..ObfuscationConfig::default()
+        },
+    });
+    let rep = socks5_connect_rep(client, &Host::Ip("127.0.0.1".parse().unwrap()), echo.port());
+    assert_eq!(rep, 0x01, "flags mismatch must fail the dial");
 }
 
 /// Regression: when every pool tunnel sits at `max_streams` (saturated

@@ -432,6 +432,38 @@ fn zero_rtt_request_flies_before_confirm() {
 }
 
 #[test]
+fn pipelined_prefixed_frame_flies_before_confirm() {
+    // Mux dial pipelining: the first prefixed frame is encrypted and
+    // written after the send phase, before the confirm phase reads the
+    // server's handshake reply. The server decodes it on the rekeyed rx
+    // direction and answers on the same session.
+    let (client_io, server_io) = duplex_pair();
+    scope(|s| {
+        let server = s.spawn(move || {
+            let mut server = Transmission::new(server_io, ObfuscationKey::default());
+            let role = server.handshake_server(TEST_SID, true).unwrap();
+            assert_eq!(role, SessionRole::MuxTunnel);
+            assert_eq!(server.read().unwrap(), b"\x02\x01pipelined open");
+            server.write(b"\x01reply").unwrap();
+        });
+
+        let mut client = Transmission::new(client_io, ObfuscationKey::default());
+        client
+            .handshake_client_send(SessionRole::MuxTunnel)
+            .unwrap();
+        let mut wire = Vec::new();
+        client
+            .encrypt_into_prefixed(&mut wire, &[0x02, 0x01], b"pipelined open")
+            .unwrap();
+        client.io_mut().write_all(&wire).unwrap();
+        let sid = client.handshake_client_confirm().unwrap();
+        assert_eq!(sid, TEST_SID);
+        assert_eq!(client.read().unwrap(), b"\x01reply");
+        server.join().unwrap();
+    });
+}
+
+#[test]
 fn confirm_without_send_is_rejected() {
     let (client_io, _server_io) = duplex_pair();
     let mut client = Transmission::new(client_io, ObfuscationKey::default());
@@ -442,7 +474,7 @@ fn confirm_without_send_is_rejected() {
 #[test]
 fn zero_rtt_defers_canary_mismatch_to_confirm() {
     // The flag-canary error moves from the handshake to the confirm phase;
-    // the already-sent 0-RTT request is simply dropped by the client.
+    // the already-sent pipelined OPEN is simply dropped by the client.
     let client_key = ObfuscationKey {
         shuffle_data: !ObfuscationKey::default().shuffle_data,
         ..ObfuscationKey::default()
@@ -459,7 +491,11 @@ fn zero_rtt_defers_canary_mismatch_to_confirm() {
     client
         .handshake_client_send(SessionRole::MuxTunnel)
         .unwrap();
-    client.write(b"doomed request").unwrap();
+    let mut wire = Vec::new();
+    client
+        .encrypt_into_prefixed(&mut wire, &[0x00, 0x01], b"doomed open")
+        .unwrap();
+    client.io_mut().write_all(&wire).unwrap();
     let err = client.handshake_client_confirm().unwrap_err();
     server_thread.join().unwrap();
     assert_eq!(err, Error::FlagsMismatch);

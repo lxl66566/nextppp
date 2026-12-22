@@ -30,6 +30,7 @@ use std::{
     any::Any,
     collections::HashMap,
     future::Future,
+    io::Write as _,
     net::TcpStream,
     sync::{
         Arc, Mutex, Weak,
@@ -43,7 +44,7 @@ use nextppp_common::{
     Endpoint,
     addr::ProxyAddr,
     fmt_duration,
-    mux::{CONTROL_STREAM, FrameKind, REPLY_OK, StreamId},
+    mux::{CONTROL_STREAM, FrameHeader, FrameKind, REPLY_OK, StreamId},
     pump,
     tunnel::{
         BufferPool, FrameReader, OutFrame, StreamEvent, StreamEvents, StreamRegistry, TxWire,
@@ -61,6 +62,11 @@ use crate::ClientRuntime;
 
 /// Per-tunnel outbound channel bound (frames).
 const OUTBOUND_BOUND: usize = 256;
+
+/// Stream id used for the OPEN pipelined into a dedicated dial's
+/// handshake: the first id [`Tunnel::alloc_stream`] hands out on a fresh
+/// tunnel.
+const PIPELINED_STREAM: StreamId = 1;
 
 /// Delay between pool refill rounds while dials keep failing.
 const DIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -95,6 +101,10 @@ pub struct TunnelEnds<R, W> {
     /// Dialer-private state kept for the tunnel's lifetime (e.g. the bond
     /// link controller used by link top-up).
     pub ctx: Option<Box<dyn Any + Send + Sync>>,
+    /// Stream whose OPEN was pipelined into the dial handshake: the frame
+    /// is already on the wire, so the tunnel registers the stream before
+    /// its reader starts.
+    pub pipelined: Option<StreamId>,
 }
 
 /// Pool parameters that differ per inbound (plain vs bond).
@@ -114,10 +124,15 @@ pub trait TunnelDialer: Send + Sync + 'static {
     /// Carrier write half.
     type W: AsyncWrite + Unpin + Send + 'static;
 
-    /// Dials one tunnel, including any per-tunnel retries.
+    /// Dials one tunnel, including any per-tunnel retries. `open` is the
+    /// target of the stream this tunnel is dialed for (dedicated and
+    /// overflow dials): single-socket dialers pipeline that stream's OPEN
+    /// into the handshake and report its id in [`TunnelEnds::pipelined`].
+    /// Warm pool dials pass `None`.
     fn dial(
         &self,
         rt: &Arc<ClientRuntime>,
+        open: Option<ProxyAddr>,
     ) -> impl Future<Output = anyhow::Result<TunnelEnds<Self::R, Self::W>>> + Send;
 
     /// Best-effort upkeep of one live tunnel (bond links topped up toward
@@ -138,8 +153,13 @@ impl TunnelDialer for PlainDialer {
     type R = tokio::net::tcp::OwnedReadHalf;
     type W = tokio::net::tcp::OwnedWriteHalf;
 
-    async fn dial(&self, rt: &Arc<ClientRuntime>) -> anyhow::Result<TunnelEnds<Self::R, Self::W>> {
-        let (session, io) = dial(rt).await?;
+    async fn dial(
+        &self,
+        rt: &Arc<ClientRuntime>,
+        open: Option<ProxyAddr>,
+    ) -> anyhow::Result<TunnelEnds<Self::R, Self::W>> {
+        let pipelined = open.is_some().then_some(PIPELINED_STREAM);
+        let (session, io) = dial(rt, open).await?;
         let id = session.session_id();
         io.set_nonblocking(true).context("nonblocking mode")?;
         let sock = tokio::net::TcpStream::from_std(io).context("tunnel stream from_std")?;
@@ -154,6 +174,7 @@ impl TunnelDialer for PlainDialer {
             id,
             teardown: None,
             ctx: None,
+            pipelined,
         })
     }
 }
@@ -288,12 +309,21 @@ impl<D: TunnelDialer> Pool<D> {
         }
     }
 
-    /// Dials a tunnel dedicated to this one stream (pooling disabled) and
-    /// runs the OPEN on it. Dedicated tunnels die with their single stream.
+    /// Dials a tunnel dedicated to this one stream (pooling disabled or
+    /// pool saturated) and awaits its OPEN verdict. Dedicated tunnels die
+    /// with their single stream.
     async fn open_dedicated(&self, addr: &ProxyAddr) -> anyhow::Result<Stream> {
-        let ends = self.dialer.dial(&self.rt).await?;
-        let tunnel = spawn_tunnel(ends, Weak::new());
-        match tunnel.open(addr, self.rt.connect_timeout).await {
+        let ends = self.dialer.dial(&self.rt, Some(addr.clone())).await?;
+        let (tunnel, pipelined) = spawn_tunnel(ends, Weak::new());
+        let opened = match pipelined {
+            Some(open) => {
+                tunnel
+                    .open_pipelined(open, addr, self.rt.connect_timeout)
+                    .await
+            },
+            None => tunnel.open(addr, self.rt.connect_timeout).await,
+        };
+        match opened {
             Ok(stream) => Ok(stream),
             Err(e) => {
                 // Refused target, REPLY timeout or tunnel death: nothing
@@ -353,6 +383,14 @@ pub struct Tunnel {
     pool: Weak<PoolInner>,
 }
 
+/// A stream whose OPEN was sent during the dial handshake, registered
+/// before the tunnel reader started so its REPLY cannot race the lookup.
+struct PipelinedOpen {
+    sid: StreamId,
+    reply: oneshot::Receiver<bool>,
+    events: StreamEvents,
+}
+
 impl Tunnel {
     /// Whether the tunnel still serves streams (set false by `mark_dead`).
     pub(crate) fn alive(&self) -> bool {
@@ -408,42 +446,36 @@ impl Tunnel {
         self.streams.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Sends OPEN and waits for the server's REPLY under a budget of
-    /// `budget` starting now (see [`Pool::open_stream`] for why the budget
-    /// is per exchange).
-    #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    async fn open(
+    /// Registers a stream slot; the demux may deliver frames for `sid` as
+    /// soon as the entry exists.
+    fn register_stream(
         self: &Arc<Tunnel>,
-        addr: &ProxyAddr,
-        budget: Duration,
-    ) -> anyhow::Result<Stream> {
-        let deadline = Instant::now() + budget;
-        let sid = self.alloc_stream();
+        sid: StreamId,
+    ) -> (oneshot::Receiver<bool>, StreamEvents) {
         let (reply_tx, reply_rx) = oneshot::channel();
         let (ev_tx, ev_rx) = stream_channel();
         self.pending.lock().unwrap().insert(sid, reply_tx);
         self.registry.lock().unwrap().insert(sid, ev_tx);
         self.streams.fetch_add(1, Ordering::Relaxed);
+        (reply_rx, ev_rx)
+    }
 
-        let mut payload = Vec::new();
-        addr.encode_into(&mut payload);
-        if self
-            .out
-            .send(OutFrame::new(FrameKind::Open, sid, payload))
-            .await
-            .is_err()
-        {
-            self.unregister(sid);
-            self.mark_dead();
-            anyhow::bail!("tunnel {:016x} closed before OPEN", self.id);
-        }
-
+    /// Resolves a registered stream's REPLY under `deadline`: a refused,
+    /// dead or timed-out open unregisters the stream and fails.
+    async fn await_reply(
+        self: &Arc<Tunnel>,
+        sid: StreamId,
+        reply_rx: oneshot::Receiver<bool>,
+        events: StreamEvents,
+        addr: &ProxyAddr,
+        deadline: Instant,
+    ) -> anyhow::Result<Stream> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, reply_rx).await {
             Ok(Ok(true)) => Ok(Stream {
                 sid,
                 tunnel: Arc::clone(self),
-                events: ev_rx,
+                events,
                 graceful: false,
             }),
             Ok(Ok(false)) => {
@@ -465,6 +497,49 @@ impl Tunnel {
                 )
             },
         }
+    }
+
+    /// Sends OPEN and waits for the server's REPLY under a budget of
+    /// `budget` starting now (see [`Pool::open_stream`] for why the budget
+    /// is per exchange).
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
+    async fn open(
+        self: &Arc<Tunnel>,
+        addr: &ProxyAddr,
+        budget: Duration,
+    ) -> anyhow::Result<Stream> {
+        let deadline = Instant::now() + budget;
+        let sid = self.alloc_stream();
+        let (reply_rx, events) = self.register_stream(sid);
+
+        let mut payload = Vec::new();
+        addr.encode_into(&mut payload);
+        if self
+            .out
+            .send(OutFrame::new(FrameKind::Open, sid, payload))
+            .await
+            .is_err()
+        {
+            self.unregister(sid);
+            self.mark_dead();
+            anyhow::bail!("tunnel {:016x} closed before OPEN", self.id);
+        }
+        self.await_reply(sid, reply_rx, events, addr, deadline)
+            .await
+    }
+
+    /// Awaits the REPLY of a stream whose OPEN already crossed the wire
+    /// during the dial handshake (see [`PipelinedOpen`]).
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
+    async fn open_pipelined(
+        self: &Arc<Tunnel>,
+        open: PipelinedOpen,
+        addr: &ProxyAddr,
+        budget: Duration,
+    ) -> anyhow::Result<Stream> {
+        let deadline = Instant::now() + budget;
+        self.await_reply(open.sid, open.reply, open.events, addr, deadline)
+            .await
     }
 }
 
@@ -537,22 +612,27 @@ impl Drop for Stream {
 /// slot are never pinned indefinitely; each attempt still carries a full
 /// `connect_timeout` budget of its own (see [`Pool::open_stream`] on
 /// per-phase budgets).
-async fn dial(rt: &Arc<ClientRuntime>) -> anyhow::Result<(Session, TcpStream)> {
+async fn dial(
+    rt: &Arc<ClientRuntime>,
+    open: Option<ProxyAddr>,
+) -> anyhow::Result<(Session, TcpStream)> {
     let deadline = Instant::now() + rt.connect_timeout * (rt.connect_retries + 1);
-    dial_endpoint(rt, deadline, SessionRole::MuxTunnel).await
+    dial_endpoint(rt, deadline, SessionRole::MuxTunnel, open).await
 }
 
 /// Shared dial body: retries routine failures toward the shared endpoint
 /// pool under one whole-phase `deadline`, requesting `role` in the
 /// handshake (plain mux tunnel or bond link; the server answers the role
-/// in its echo).
+/// in its echo). `open` optionally pipelines that target's OPEN frame
+/// into the handshake flight.
 pub(crate) async fn dial_endpoint(
     rt: &Arc<ClientRuntime>,
     deadline: Instant,
     role: SessionRole,
+    open: Option<ProxyAddr>,
 ) -> anyhow::Result<(Session, TcpStream)> {
     let rt = Arc::clone(rt);
-    tokio::task::spawn_blocking(move || dial_sync(&rt, deadline, role))
+    tokio::task::spawn_blocking(move || dial_sync(&rt, deadline, role, open.as_ref()))
         .await
         .context("dial task join")?
 }
@@ -561,12 +641,13 @@ fn dial_sync(
     rt: &ClientRuntime,
     deadline: Instant,
     role: SessionRole,
+    open: Option<&ProxyAddr>,
 ) -> anyhow::Result<(Session, TcpStream)> {
     let mut attempt = 0u32;
     let mut last: Option<anyhow::Error> = None;
     while Instant::now() < deadline {
         let endpoint = rt.endpoints.select(Instant::now());
-        match dial_once(rt, &endpoint, deadline, role) {
+        match dial_once(rt, &endpoint, deadline, role, open) {
             Ok(v) => {
                 rt.endpoints.record_success(&endpoint);
                 return Ok(v);
@@ -600,8 +681,9 @@ fn dial_once(
     endpoint: &Endpoint,
     deadline: Instant,
     role: SessionRole,
+    open: Option<&ProxyAddr>,
 ) -> anyhow::Result<(Session, TcpStream)> {
-    dial_once_inner(rt, endpoint, deadline, role)
+    dial_once_inner(rt, endpoint, deadline, role, open)
         .with_context(|| format!("dial endpoint {endpoint}"))
 }
 
@@ -610,6 +692,7 @@ fn dial_once_inner(
     endpoint: &Endpoint,
     deadline: Instant,
     role: SessionRole,
+    open: Option<&ProxyAddr>,
 ) -> anyhow::Result<(Session, TcpStream)> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -632,7 +715,35 @@ fn dial_once_inner(
     stream.set_read_timeout(Some(budget))?;
     stream.set_write_timeout(Some(budget))?;
     let mut tx = Transmission::new(stream, Arc::clone(&rt.server_key));
-    tx.handshake_client(role).context("nextppp handshake")?;
+    match open {
+        // Dedicated dial: the OPEN of the stream this tunnel is being
+        // dialed for flies with the handshake. The tx cipher is already
+        // data-plane after the send phase, so the frame is encrypted and
+        // written before the server's handshake reply is read (one RTT
+        // saved). Canary/role validation still runs in the confirm phase
+        // before any REPLY is consumed.
+        Some(addr) => {
+            tx.handshake_client_send(role)
+                .context("nextppp handshake")?;
+            let mut payload = Vec::new();
+            addr.encode_into(&mut payload);
+            let mut wire = Vec::new();
+            tx.encrypt_into_prefixed(
+                &mut wire,
+                FrameHeader::new(FrameKind::Open, PIPELINED_STREAM).as_slice(),
+                &payload,
+            )
+            .context("encrypt pipelined OPEN")?;
+            tx.io_mut()
+                .write_all(&wire)
+                .context("write pipelined OPEN")?;
+            tx.handshake_client_confirm().context("nextppp handshake")?;
+        },
+        // Warm pool dial: no stream yet, combined handshake.
+        None => {
+            tx.handshake_client(role).context("nextppp handshake")?;
+        },
+    }
     // Data plane: no socket timeouts; the mux heartbeat detects a dead
     // peer in single-digit seconds, kernel keepalive (set by
     // `tcp_connect`) is the TCP-level backstop.
@@ -663,35 +774,50 @@ fn retryable(err: &anyhow::Error) -> bool {
 }
 
 /// Splits dialed tunnel ends into the writer/reader task pair of a tunnel.
-fn spawn_tunnel<R, W>(ends: TunnelEnds<R, W>, pool: Weak<PoolInner>) -> Arc<Tunnel>
+/// A pipelined OPEN stream is registered before the reader starts (its
+/// REPLY may already be buffered on the socket) and returned to the
+/// caller awaiting the verdict.
+fn spawn_tunnel<R, W>(
+    ends: TunnelEnds<R, W>,
+    pool: Weak<PoolInner>,
+) -> (Arc<Tunnel>, Option<PipelinedOpen>)
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let TunnelEnds {
+        pool: buffers,
+        reader,
+        writer: wire,
+        write,
+        id,
+        teardown,
+        ctx,
+        pipelined,
+    } = ends;
     let (out_tx, out_rx) = mpsc::channel(OUTBOUND_BOUND);
-    let writer = tokio::spawn(run_writer(
-        ends.writer,
-        ends.write,
-        out_rx,
-        ends.pool.clone(),
-    ));
+    let writer = tokio::spawn(run_writer(wire, write, out_rx, buffers.clone()));
     let tunnel = Arc::new(Tunnel {
-        id: ends.id,
-        buffers: ends.pool,
+        id,
+        buffers,
         out: out_tx,
         registry: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
-        next_stream: AtomicU32::new(0),
+        next_stream: AtomicU32::new(pipelined.unwrap_or(0)),
         streams: AtomicU32::new(0),
         alive: AtomicBool::new(true),
         reader: Mutex::new(None),
-        teardown: Mutex::new(ends.teardown),
-        ctx: Mutex::new(ends.ctx),
+        teardown: Mutex::new(teardown),
+        ctx: Mutex::new(ctx),
         pool,
     });
-    let reader = tokio::spawn(run_reader(Arc::clone(&tunnel), ends.reader, writer));
-    *tunnel.reader.lock().unwrap() = Some(reader);
-    tunnel
+    let open = pipelined.map(|sid| {
+        let (reply, events) = tunnel.register_stream(sid);
+        PipelinedOpen { sid, reply, events }
+    });
+    let reader_task = tokio::spawn(run_reader(Arc::clone(&tunnel), reader, writer));
+    *tunnel.reader.lock().unwrap() = Some(reader_task);
+    (tunnel, open)
 }
 
 /// Tunnel reader task: demultiplexes frames into OPEN replies and
@@ -823,9 +949,9 @@ async fn maintain<D: TunnelDialer>(
             inner.dialing.fetch_add(1, Ordering::Relaxed);
             tokio::spawn(async move {
                 let _dialing = DialingGuard(&inner);
-                match dialer.dial(&rt).await {
+                match dialer.dial(&rt, None).await {
                     Ok(ends) => {
-                        let tunnel = spawn_tunnel(ends, Arc::downgrade(&inner));
+                        let (tunnel, _) = spawn_tunnel(ends, Arc::downgrade(&inner));
                         inner.tunnels.lock().unwrap().push(tunnel);
                         inner.added.notify_waiters();
                     },
